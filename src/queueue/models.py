@@ -44,6 +44,7 @@ class Job:
     job_type: str
     payload: dict[str, Any]
     status: JobStatus
+    priority: int
     attempts: int
     max_retries: int
     timeout_seconds: float

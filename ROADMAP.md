@@ -6,7 +6,7 @@ Ideas and planned work for **queueue**. Ordering is approximate priority.
 
 - [ ] **Process-isolated job execution** — run handlers in a subprocess so hard timeouts can kill the worker thread/process cleanly (today, timed-out threads may linger until exit).
 - [ ] **Exponential backoff on retry** — optional `backoff_base` / `backoff_max` per job or queue defaults.
-- [ ] **Job priorities** — integer priority column; claim order by priority then id.
+- [x] **Job priorities** — integer priority column; claim order by priority DESC then id ASC.
 - [ ] **Scheduled / delayed job dashboard** — richer `list` filters (`available_at`, type, time range).
 - [ ] **Structured result storage** — always store JSON result + optional blob table for large outputs.
 

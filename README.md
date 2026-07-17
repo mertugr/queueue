@@ -10,6 +10,7 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 |--------|-------------|
 | **Enqueue** | Submit jobs with type, JSON payload, max retries, timeout, optional delay |
 | **Unique keys** | Every job has a key; re-submitting the same key never creates a duplicate |
+| **Priority** | Integer priority; higher values are claimed first (FIFO within a priority) |
 | **Atomic claim** | `BEGIN IMMEDIATE` + status check so only one worker owns a job |
 | **Retries** | Failed jobs return to `pending` until attempts are exhausted |
 | **Per-job timeout** | Handler runs in a thread pool with `future.result(timeout=…)` |
@@ -53,6 +54,7 @@ Requires **Python 3.10+**. No runtime dependencies beyond the stdlib.
 # Submit a job (built-in "echo" handler)
 queueue submit echo -p '{"message":"hello"}'
 queueue submit echo -k order-42 -p '{"message":"hello"}'  # idempotent by key
+queueue submit echo -k urgent --priority 10 -p '{"message":"soon"}'
 
 # List jobs
 queueue list
@@ -94,6 +96,7 @@ with JobQueue("queueue.db") as q:
         "resize_image",
         {"path": "/tmp/a.png"},
         key="resize:/tmp/a.png",  # unique; re-submit returns same job
+        priority=5,               # higher claimed first
         max_retries=3,
         timeout_seconds=30,
     )
@@ -117,7 +120,8 @@ Register your own with `@register("my_type")`.
 ## CLI reference
 
 ```
-queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--fail-if-exists] [--max-retries N] [--timeout SEC] [--delay SEC]
+queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--priority N] [--fail-if-exists]
+                                    [--max-retries N] [--timeout SEC] [--delay SEC]
 queueue [--db PATH] list [--status STATUS] [--limit N] [-v]
 queueue [--db PATH] status JOB_ID [--stats]
 queueue [--db PATH] cancel JOB_ID
@@ -132,6 +136,8 @@ queueue [--db PATH] handlers
 - **WAL mode** SQLite for concurrent readers/writers.
 - **Explicit transactions** with `BEGIN IMMEDIATE` for claim/complete/fail/cancel.
 - **Attempts** increment on claim; total tries = `max_retries + 1`.
+- **Priority-aware claim** — `ORDER BY priority DESC, id ASC` among available pending jobs.
+- **Migrations** — `init_db` adds new columns (e.g. `job_key`, `priority`) in place; existing rows are kept.
 - **Timeouts** use a single-thread pool executor; timed-out handlers may still run until process exit (documented limitation; see ROADMAP for process isolation).
 
 ## Tests
