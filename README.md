@@ -1,0 +1,143 @@
+# queueue
+
+A small, reliable **SQLite-backed job queue** for Python.
+
+Workers claim pending jobs atomically, run registered handlers with **per-job timeouts** and **configurable retries**, and shut down gracefully without losing work or double-running the same job.
+
+## Features
+
+| Feature | Description |
+|--------|-------------|
+| **Enqueue** | Submit jobs with type, JSON payload, max retries, timeout, optional delay |
+| **Atomic claim** | `BEGIN IMMEDIATE` + status check so only one worker owns a job |
+| **Retries** | Failed jobs return to `pending` until attempts are exhausted |
+| **Per-job timeout** | Handler runs in a thread pool with `future.result(timeout=…)` |
+| **Cancel** | Cancel pending jobs via API or CLI |
+| **Graceful shutdown** | Stop claiming; finish in-flight work; release unprocessed claims |
+| **Crash recovery** | Requeue stale `running` jobs whose claim has expired |
+| **CLI** | `submit`, `list`, `status`, `cancel`, `stats`, `work`, `handlers` |
+
+### Job lifecycle
+
+```
+pending ──claim──► running ──complete──► succeeded
+                      │
+                      ├──fail (retries left)──► pending
+                      ├──fail (exhausted)───► failed
+                      └──release (shutdown)─► pending
+
+pending ──cancel──► cancelled
+```
+
+**Safety guarantees**
+
+- **Never lose a job on graceful shutdown** — unprocessed claims are released to `pending`; in-flight jobs are allowed to finish.
+- **Never run twice under normal operation** — claim is exclusive; complete/fail require matching `worker_id`.
+- **Crash safety** — workers requeue jobs stuck in `running` past `--stale-after` (default 300s).
+
+## Install
+
+```bash
+# from the repo root
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+Requires **Python 3.10+**. No runtime dependencies beyond the stdlib.
+
+## Quick start
+
+```bash
+# Submit a job (built-in "echo" handler)
+queueue submit echo -p '{"message":"hello"}'
+
+# List jobs
+queueue list
+queueue list --status pending -v
+
+# Inspect one job
+queueue status 1 --stats
+
+# Cancel a pending job
+queueue cancel 1
+
+# Run a worker (Ctrl+C for graceful shutdown)
+queueue work --max-jobs 10
+
+# Or leave it running
+queueue work --poll-interval 0.5
+```
+
+Database path defaults to `queueue.db` in the current directory, or `$QUEUEUE_DB`.
+
+```bash
+queueue --db /tmp/myqueue.db submit echo -p '{}'
+```
+
+## Python API
+
+```python
+from queueue import JobQueue, Worker
+from queueue.handlers import register
+
+@register("resize_image")
+def resize_image(payload: dict):
+    path = payload["path"]
+    # ... do work ...
+    return {"path": path, "ok": True}
+
+with JobQueue("queueue.db") as q:
+    job = q.enqueue(
+        "resize_image",
+        {"path": "/tmp/a.png"},
+        max_retries=3,
+        timeout_seconds=30,
+    )
+    print(job.id, job.status)
+
+with Worker("queueue.db") as worker:
+    worker.install_signal_handlers()  # SIGINT / SIGTERM
+    worker.run()  # until shutdown
+```
+
+### Built-in handlers
+
+| Type | Behavior |
+|------|----------|
+| `echo` | Returns `payload["message"]` or the whole payload |
+| `sleep` | Sleeps `payload["seconds"]` (default 1) |
+| `fail` | Raises `RuntimeError` (for testing retries) |
+
+Register your own with `@register("my_type")`.
+
+## CLI reference
+
+```
+queueue [--db PATH] submit TYPE [-p JSON] [--max-retries N] [--timeout SEC] [--delay SEC]
+queueue [--db PATH] list [--status STATUS] [--limit N] [-v]
+queueue [--db PATH] status JOB_ID [--stats]
+queueue [--db PATH] cancel JOB_ID
+queueue [--db PATH] stats
+queueue [--db PATH] work [--worker-id ID] [--poll-interval SEC] [--max-jobs N]
+                         [--stale-after SEC] [--no-recover] [-v]
+queueue [--db PATH] handlers
+```
+
+## Design notes
+
+- **WAL mode** SQLite for concurrent readers/writers.
+- **Explicit transactions** with `BEGIN IMMEDIATE` for claim/complete/fail/cancel.
+- **Attempts** increment on claim; total tries = `max_retries + 1`.
+- **Timeouts** use a single-thread pool executor; timed-out handlers may still run until process exit (documented limitation; see ROADMAP for process isolation).
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest -v
+```
+
+## License
+
+MIT

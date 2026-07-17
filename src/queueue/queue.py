@@ -1,0 +1,428 @@
+"""Job queue operations backed by SQLite."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional, Sequence, Union
+
+from queueue.db import connect, init_db
+from queueue.models import Job, JobStatus
+
+PathLike = Union[str, Path]
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _row_to_job(row: sqlite3.Row) -> Job:
+    payload = json.loads(row["payload"]) if row["payload"] else {}
+    return Job(
+        id=row["id"],
+        job_type=row["job_type"],
+        payload=payload,
+        status=JobStatus(row["status"]),
+        attempts=row["attempts"],
+        max_retries=row["max_retries"],
+        timeout_seconds=row["timeout_seconds"],
+        result=row["result"],
+        error=row["error"],
+        worker_id=row["worker_id"],
+        claimed_at=row["claimed_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        available_at=row["available_at"],
+    )
+
+
+class JobQueue:
+    """SQLite-backed job queue with atomic claim and safe state transitions."""
+
+    def __init__(self, db_path: PathLike):
+        self.db_path = Path(db_path)
+        self._conn = connect(self.db_path)
+        init_db(self._conn)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "JobQueue":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ enqueue
+
+    def enqueue(
+        self,
+        job_type: str,
+        payload: Optional[dict[str, Any]] = None,
+        *,
+        max_retries: int = 3,
+        timeout_seconds: float = 60.0,
+        delay_seconds: float = 0.0,
+    ) -> Job:
+        """Insert a new pending job and return it."""
+        if not job_type:
+            raise ValueError("job_type must be non-empty")
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must be >= 0")
+
+        now = _utcnow()
+        if delay_seconds > 0:
+            available = datetime.now(timezone.utc).timestamp() + delay_seconds
+            available_at = datetime.fromtimestamp(available, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+        else:
+            available_at = now
+
+        payload_json = json.dumps(payload or {})
+        cur = self._conn.execute(
+            """
+            INSERT INTO jobs (
+                job_type, payload, status, attempts, max_retries,
+                timeout_seconds, created_at, updated_at, available_at
+            ) VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+            """,
+            (job_type, payload_json, max_retries, timeout_seconds, now, now, available_at),
+        )
+        job_id = cur.lastrowid
+        assert job_id is not None
+        job = self.get(job_id)
+        assert job is not None
+        return job
+
+    # ------------------------------------------------------------------ read
+
+    def get(self, job_id: int) -> Optional[Job]:
+        row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return _row_to_job(row) if row else None
+
+    def list_jobs(
+        self,
+        *,
+        status: Optional[JobStatus | str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Job]:
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            status_val = status.value if isinstance(status, JobStatus) else status
+            clauses.append("status = ?")
+            params.append(status_val)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([limit, offset])
+        rows = self._conn.execute(
+            f"SELECT * FROM jobs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            params,
+        ).fetchall()
+        return [_row_to_job(r) for r in rows]
+
+    def count(self, status: Optional[JobStatus | str] = None) -> int:
+        if status is None:
+            row = self._conn.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()
+        else:
+            status_val = status.value if isinstance(status, JobStatus) else status
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE status = ?", (status_val,)
+            ).fetchone()
+        return int(row["c"])
+
+    # ------------------------------------------------------------------ claim
+
+    def claim(self, worker_id: str) -> Optional[Job]:
+        """
+        Atomically claim the oldest available pending job for *worker_id*.
+
+        Uses BEGIN IMMEDIATE so concurrent workers serialize claim attempts.
+        Only one worker wins for a given row.
+        """
+        if not worker_id:
+            raise ValueError("worker_id must be non-empty")
+
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status = 'pending' AND available_at <= ?
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute("COMMIT")
+                return None
+
+            job_id = row["id"]
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running',
+                    worker_id = ?,
+                    claimed_at = ?,
+                    attempts = attempts + 1,
+                    updated_at = ?,
+                    error = NULL
+                WHERE id = ? AND status = 'pending'
+                """,
+                (worker_id, now, now, job_id),
+            )
+            if cur.rowcount != 1:
+                # Lost a race (should be rare under BEGIN IMMEDIATE) — retry next loop.
+                self._conn.execute("COMMIT")
+                return None
+
+            claimed = self._conn.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            self._conn.execute("COMMIT")
+            return _row_to_job(claimed) if claimed else None
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # ------------------------------------------------------------------ complete / fail / requeue
+
+    def complete(self, job_id: int, worker_id: str, result: Any = None) -> Optional[Job]:
+        """Mark a running job as succeeded. Only the claiming worker may complete it."""
+        now = _utcnow()
+        if result is None:
+            result_str = None
+        elif isinstance(result, str):
+            result_str = result
+        else:
+            result_str = json.dumps(result)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'succeeded',
+                    result = ?,
+                    error = NULL,
+                    updated_at = ?,
+                    worker_id = NULL,
+                    claimed_at = NULL
+                WHERE id = ? AND status = 'running' AND worker_id = ?
+                """,
+                (result_str, now, job_id, worker_id),
+            )
+            if cur.rowcount != 1:
+                self._conn.execute("COMMIT")
+                return None
+            row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            self._conn.execute("COMMIT")
+            return _row_to_job(row) if row else None
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def fail(
+        self,
+        job_id: int,
+        worker_id: str,
+        error: str,
+        *,
+        requeue: Optional[bool] = None,
+        delay_seconds: float = 0.0,
+    ) -> Optional[Job]:
+        """
+        Record a failure for a running job owned by *worker_id*.
+
+        If retries remain (or requeue=True), job returns to pending; otherwise failed.
+        """
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE id = ? AND status = 'running' AND worker_id = ?",
+                (job_id, worker_id),
+            ).fetchone()
+            if row is None:
+                self._conn.execute("COMMIT")
+                return None
+
+            job = _row_to_job(row)
+            # attempts already incremented on claim; max_retries is extra tries after first.
+            # Total allowed attempts = max_retries + 1
+            should_requeue = requeue if requeue is not None else (job.attempts <= job.max_retries)
+
+            if should_requeue:
+                if delay_seconds > 0:
+                    available = datetime.now(timezone.utc).timestamp() + delay_seconds
+                    available_at = datetime.fromtimestamp(
+                        available, tz=timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                else:
+                    available_at = now
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'pending',
+                        error = ?,
+                        updated_at = ?,
+                        worker_id = NULL,
+                        claimed_at = NULL,
+                        available_at = ?
+                    WHERE id = ? AND status = 'running' AND worker_id = ?
+                    """,
+                    (error, now, available_at, job_id, worker_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed',
+                        error = ?,
+                        updated_at = ?,
+                        worker_id = NULL,
+                        claimed_at = NULL
+                    WHERE id = ? AND status = 'running' AND worker_id = ?
+                    """,
+                    (error, now, job_id, worker_id),
+                )
+
+            out = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            self._conn.execute("COMMIT")
+            return _row_to_job(out) if out else None
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def release(self, job_id: int, worker_id: str) -> Optional[Job]:
+        """
+        Return a running job to pending without counting an extra failure.
+
+        Used for graceful shutdown: job was claimed but must not be lost and
+        must not be marked failed so another worker can pick it up.
+        Decrements attempts so a pure shutdown release does not burn a retry.
+        """
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'pending',
+                    attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                    worker_id = NULL,
+                    claimed_at = NULL,
+                    updated_at = ?,
+                    available_at = ?
+                WHERE id = ? AND status = 'running' AND worker_id = ?
+                """,
+                (now, now, job_id, worker_id),
+            )
+            if cur.rowcount != 1:
+                self._conn.execute("COMMIT")
+                return None
+            row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            self._conn.execute("COMMIT")
+            return _row_to_job(row) if row else None
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # ------------------------------------------------------------------ cancel
+
+    def cancel(self, job_id: int) -> Optional[Job]:
+        """Cancel a pending job. Running/terminal jobs cannot be cancelled."""
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled',
+                    updated_at = ?,
+                    worker_id = NULL,
+                    claimed_at = NULL
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now, job_id),
+            )
+            if cur.rowcount != 1:
+                self._conn.execute("COMMIT")
+                return None
+            row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            self._conn.execute("COMMIT")
+            return _row_to_job(row) if row else None
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # ------------------------------------------------------------------ recovery
+
+    def requeue_stale(self, stale_after_seconds: float = 300.0) -> list[int]:
+        """
+        Requeue running jobs whose claim is older than *stale_after_seconds*.
+
+        Protects against worker crashes that leave jobs stuck in 'running'.
+        Returns the list of requeued job ids.
+        """
+        if stale_after_seconds <= 0:
+            raise ValueError("stale_after_seconds must be > 0")
+
+        cutoff_ts = datetime.now(timezone.utc).timestamp() - stale_after_seconds
+        cutoff = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"
+        )
+        now = _utcnow()
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status = 'running' AND claimed_at IS NOT NULL AND claimed_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                self._conn.execute(
+                    f"""
+                    UPDATE jobs
+                    SET status = 'pending',
+                        worker_id = NULL,
+                        claimed_at = NULL,
+                        updated_at = ?,
+                        available_at = ?,
+                        error = COALESCE(error, 'requeued: stale claim')
+                    WHERE id IN ({placeholders}) AND status = 'running'
+                    """,
+                    [now, now, *ids],
+                )
+            self._conn.execute("COMMIT")
+            return ids
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def stats(self) -> dict[str, int]:
+        """Return counts keyed by status (and total)."""
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS c FROM jobs GROUP BY status"
+        ).fetchall()
+        out = {s.value: 0 for s in JobStatus}
+        for r in rows:
+            out[r["status"]] = int(r["c"])
+        out["total"] = sum(out[s.value] for s in JobStatus)
+        return out

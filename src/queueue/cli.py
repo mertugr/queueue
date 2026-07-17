@@ -1,0 +1,251 @@
+"""Command-line interface for queueue."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+
+from queueue import __version__
+from queueue.handlers import list_handlers
+from queueue.models import Job, JobStatus
+from queueue.queue import JobQueue
+from queueue.worker import Worker
+
+DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
+
+
+def _fmt_job(job: Job, verbose: bool = False) -> str:
+    base = (
+        f"#{job.id:<6} {job.status.value:<10} type={job.job_type:<12} "
+        f"attempts={job.attempts}/{job.max_retries + 1} "
+        f"timeout={job.timeout_seconds}s"
+    )
+    if not verbose:
+        return base
+    lines = [
+        base,
+        f"  created={job.created_at} updated={job.updated_at}",
+        f"  available_at={job.available_at}",
+        f"  payload={json.dumps(job.payload)}",
+    ]
+    if job.worker_id:
+        lines.append(f"  worker_id={job.worker_id} claimed_at={job.claimed_at}")
+    if job.result is not None:
+        lines.append(f"  result={job.result}")
+    if job.error is not None:
+        lines.append(f"  error={job.error}")
+    return "\n".join(lines)
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    payload = {}
+    if args.payload:
+        payload = json.loads(args.payload)
+    with JobQueue(args.db) as q:
+        job = q.enqueue(
+            args.type,
+            payload,
+            max_retries=args.max_retries,
+            timeout_seconds=args.timeout,
+            delay_seconds=args.delay,
+        )
+    print(f"enqueued job #{job.id} type={job.job_type} status={job.status.value}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    status: Optional[str] = args.status
+    with JobQueue(args.db) as q:
+        jobs = q.list_jobs(status=status, limit=args.limit)
+        if not jobs:
+            print("(no jobs)")
+            return 0
+        for job in jobs:
+            print(_fmt_job(job, verbose=args.verbose))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    with JobQueue(args.db) as q:
+        job = q.get(args.job_id)
+        if job is None:
+            print(f"job #{args.job_id} not found", file=sys.stderr)
+            return 1
+        print(_fmt_job(job, verbose=True))
+        if args.stats:
+            print("--- queue stats ---")
+            for k, v in q.stats().items():
+                print(f"  {k}: {v}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    with JobQueue(args.db) as q:
+        job = q.cancel(args.job_id)
+        if job is None:
+            existing = q.get(args.job_id)
+            if existing is None:
+                print(f"job #{args.job_id} not found", file=sys.stderr)
+            else:
+                print(
+                    f"cannot cancel job #{args.job_id} "
+                    f"(status={existing.status.value}; only pending jobs can be cancelled)",
+                    file=sys.stderr,
+                )
+            return 1
+        print(f"cancelled job #{job.id}")
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    with JobQueue(args.db) as q:
+        for k, v in q.stats().items():
+            print(f"{k}: {v}")
+    return 0
+
+
+def cmd_work(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    # Ensure built-in handlers are loaded
+    import queueue.handlers  # noqa: F401
+
+    with Worker(
+        args.db,
+        worker_id=args.worker_id,
+        poll_interval=args.poll_interval,
+        stale_after_seconds=args.stale_after,
+        recover_stale=not args.no_recover,
+    ) as worker:
+        worker.install_signal_handlers()
+        processed = worker.run(max_jobs=args.max_jobs)
+    print(f"worker exited after processing {processed} job(s)")
+    return 0
+
+
+def cmd_handlers(_args: argparse.Namespace) -> int:
+    import queueue.handlers  # noqa: F401
+
+    names = list_handlers()
+    if not names:
+        print("(no handlers)")
+    for name in names:
+        print(name)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="queueue",
+        description="SQLite-backed job queue — submit, inspect, cancel, and work jobs.",
+    )
+    parser.add_argument("--version", action="version", version=f"queueue {__version__}")
+    parser.add_argument(
+        "--db",
+        default=DEFAULT_DB,
+        help=f"path to SQLite database (default: {DEFAULT_DB} or $QUEUEUE_DB)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_submit = sub.add_parser("submit", help="enqueue a new job")
+    p_submit.add_argument("type", help="job type (handler name)")
+    p_submit.add_argument(
+        "--payload",
+        "-p",
+        default="{}",
+        help='JSON payload object (default: "{}")',
+    )
+    p_submit.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="extra attempts after the first failure (default: 3)",
+    )
+    p_submit.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="per-job timeout in seconds (default: 60)",
+    )
+    p_submit.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="delay before job becomes available (seconds)",
+    )
+    p_submit.set_defaults(func=cmd_submit)
+
+    p_list = sub.add_parser("list", help="list jobs")
+    p_list.add_argument(
+        "--status",
+        choices=[s.value for s in JobStatus],
+        help="filter by status",
+    )
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--verbose", "-v", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_status = sub.add_parser("status", help="show one job (and optional queue stats)")
+    p_status.add_argument("job_id", type=int)
+    p_status.add_argument("--stats", action="store_true", help="also print queue stats")
+    p_status.set_defaults(func=cmd_status)
+
+    p_cancel = sub.add_parser("cancel", help="cancel a pending job")
+    p_cancel.add_argument("job_id", type=int)
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    p_stats = sub.add_parser("stats", help="print queue counts by status")
+    p_stats.set_defaults(func=cmd_stats)
+
+    p_work = sub.add_parser("work", help="run a worker process")
+    p_work.add_argument("--worker-id", default=None, help="stable worker id (optional)")
+    p_work.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.5,
+        help="seconds between idle polls (default: 0.5)",
+    )
+    p_work.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="exit after processing this many jobs",
+    )
+    p_work.add_argument(
+        "--stale-after",
+        type=float,
+        default=300.0,
+        help="requeue running jobs older than this many seconds (default: 300)",
+    )
+    p_work.add_argument(
+        "--no-recover",
+        action="store_true",
+        help="do not requeue stale running jobs",
+    )
+    p_work.add_argument("--verbose", "-v", action="store_true")
+    p_work.set_defaults(func=cmd_work)
+
+    p_handlers = sub.add_parser("handlers", help="list registered job handlers")
+    p_handlers.set_defaults(func=cmd_handlers)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # Normalize db path
+    args.db = str(Path(args.db))
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
