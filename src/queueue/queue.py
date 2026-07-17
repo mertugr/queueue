@@ -474,6 +474,76 @@ class JobQueue:
             self._conn.execute("ROLLBACK")
             raise
 
+    def purge(
+        self,
+        *,
+        statuses: Optional[Sequence[JobStatus | str]] = None,
+        include_running: bool = False,
+    ) -> dict[str, int]:
+        """
+        Delete jobs from the queue permanently.
+
+        By default removes only *terminal* jobs (succeeded, failed, cancelled) —
+        safe historical cleanup that does not touch pending or running work.
+
+        Args:
+            statuses: If set, only delete jobs in these statuses. When omitted,
+                defaults to succeeded/failed/cancelled.
+            include_running: Allow deleting ``running`` jobs. Default False.
+                Use only when you are sure no live worker owns those rows.
+
+        Returns:
+            Counts deleted per status, plus ``total``.
+        """
+        if statuses is None:
+            targets = [
+                JobStatus.SUCCEEDED,
+                JobStatus.FAILED,
+                JobStatus.CANCELLED,
+            ]
+        else:
+            targets = []
+            for s in statuses:
+                st = s if isinstance(s, JobStatus) else JobStatus(str(s))
+                targets.append(st)
+
+        if not targets:
+            raise ValueError("statuses must be non-empty when provided")
+
+        if JobStatus.RUNNING in targets and not include_running:
+            raise ValueError(
+                "refusing to purge running jobs without include_running=True"
+            )
+
+        status_vals = [s.value for s in targets]
+        placeholders = ",".join("?" * len(status_vals))
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                f"""
+                SELECT status, COUNT(*) AS c FROM jobs
+                WHERE status IN ({placeholders})
+                GROUP BY status
+                """,
+                status_vals,
+            ).fetchall()
+            by_status = {s.value: 0 for s in targets}
+            for r in rows:
+                by_status[r["status"]] = int(r["c"])
+
+            self._conn.execute(
+                f"DELETE FROM jobs WHERE status IN ({placeholders})",
+                status_vals,
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        by_status["total"] = sum(by_status[s.value] for s in targets)
+        return by_status
+
     # ------------------------------------------------------------------ recovery
 
     def requeue_stale(self, stale_after_seconds: float = 300.0) -> list[int]:

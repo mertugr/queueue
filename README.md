@@ -15,6 +15,7 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 | **Retries** | Failed jobs return to `pending` until attempts are exhausted |
 | **Per-job timeout** | Handler runs in a thread pool with `future.result(timeout=…)` |
 | **Cancel** | Cancel pending jobs via API or CLI |
+| **Purge** | Delete terminal (or selected) jobs to clean the database |
 | **Graceful shutdown** | Stop claiming; finish in-flight work; release unprocessed claims |
 | **Crash recovery** | Requeue stale `running` jobs whose claim has expired |
 | **CLI** | `submit`, `list`, `status`, `cancel`, `stats`, `work`, `handlers` |
@@ -65,6 +66,11 @@ queueue status 1 --stats
 
 # Cancel a pending job
 queueue cancel 1
+
+# Purge finished jobs (succeeded/failed/cancelled)
+queueue purge
+queueue purge --status failed
+queueue purge --all --yes
 
 # Run a worker (Ctrl+C for graceful shutdown)
 queueue work --max-jobs 10
@@ -125,6 +131,7 @@ queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--priority N] [--fail-if-exi
 queueue [--db PATH] list [--status STATUS] [--limit N] [-v]
 queueue [--db PATH] status JOB_ID [--stats]
 queueue [--db PATH] cancel JOB_ID
+queueue [--db PATH] purge [--status STATUS] [--all] [--include-running] [-y]
 queueue [--db PATH] stats
 queueue [--db PATH] work [--worker-id ID] [--poll-interval SEC] [--max-jobs N]
                          [--stale-after SEC] [--no-recover] [-v]
