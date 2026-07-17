@@ -22,7 +22,7 @@ DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
 def _fmt_job(job: Job, verbose: bool = False) -> str:
     base = (
         f"#{job.id:<6} {job.status.value:<10} type={job.job_type:<12} "
-        f"key={job.key} "
+        f"key={job.key} prio={job.priority} "
         f"attempts={job.attempts}/{job.max_retries + 1} "
         f"timeout={job.timeout_seconds}s"
     )
@@ -31,6 +31,7 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
     lines = [
         base,
         f"  key={job.key}",
+        f"  priority={job.priority}",
         f"  created={job.created_at} updated={job.updated_at}",
         f"  available_at={job.available_at}",
         f"  payload={json.dumps(job.payload)}",
@@ -60,6 +61,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 args.type,
                 payload,
                 key=args.key,
+                priority=args.priority,
                 max_retries=args.max_retries,
                 timeout_seconds=args.timeout,
                 delay_seconds=args.delay,
@@ -71,7 +73,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
     action = "exists" if existed else "enqueued"
     print(
         f"{action} job #{job.id} key={job.key} "
-        f"type={job.job_type} status={job.status.value}"
+        f"type={job.job_type} priority={job.priority} status={job.status.value}"
     )
     return 0
 
@@ -204,6 +206,12 @@ def build_parser() -> argparse.ArgumentParser:
         "-k",
         default=None,
         help="unique job key (idempotent submit; auto-generated if omitted)",
+    )
+    p_submit.add_argument(
+        "--priority",
+        type=int,
+        default=0,
+        help="job priority; higher values are claimed first (default: 0)",
     )
     p_submit.add_argument(
         "--fail-if-exists",

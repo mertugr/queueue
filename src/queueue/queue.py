@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
-from queueue.db import connect, init_db
+from queueue.db import DEFAULT_PRIORITY, connect, init_db
 from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
@@ -25,12 +25,18 @@ def _row_to_job(row: sqlite3.Row) -> Job:
     key = row["job_key"] if "job_key" in row.keys() else None
     if not key:
         key = f"missing-{row['id']}"
+    # Missing priority only on pre-migration rows mid-upgrade; default safely.
+    if "priority" in row.keys() and row["priority"] is not None:
+        priority = int(row["priority"])
+    else:
+        priority = DEFAULT_PRIORITY
     return Job(
         id=row["id"],
         key=key,
         job_type=row["job_type"],
         payload=payload,
         status=JobStatus(row["status"]),
+        priority=priority,
         attempts=row["attempts"],
         max_retries=row["max_retries"],
         timeout_seconds=row["timeout_seconds"],
@@ -69,6 +75,7 @@ class JobQueue:
         payload: Optional[dict[str, Any]] = None,
         *,
         key: Optional[str] = None,
+        priority: int = DEFAULT_PRIORITY,
         max_retries: int = 3,
         timeout_seconds: float = 60.0,
         delay_seconds: float = 0.0,
@@ -82,6 +89,9 @@ class JobQueue:
 
         - ``on_duplicate="return_existing"`` (default): return the existing job.
         - ``on_duplicate="error"``: raise :class:`DuplicateJobError`.
+
+        *priority* controls claim order: higher values are claimed before lower
+        ones; ties break by lower id (FIFO within the same priority).
         """
         if not job_type:
             raise ValueError("job_type must be non-empty")
@@ -95,6 +105,10 @@ class JobQueue:
             raise ValueError(
                 "on_duplicate must be 'return_existing' or 'error'"
             )
+        try:
+            priority_i = int(priority)
+        except (TypeError, ValueError) as e:
+            raise ValueError("priority must be an integer") from e
 
         if key is None:
             job_key = uuid.uuid4().hex
@@ -132,14 +146,16 @@ class JobQueue:
             cur = self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_key, job_type, payload, status, attempts, max_retries,
-                    timeout_seconds, created_at, updated_at, available_at
-                ) VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+                    job_key, job_type, payload, status, priority, attempts,
+                    max_retries, timeout_seconds, created_at, updated_at,
+                    available_at
+                ) VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_key,
                     job_type,
                     payload_json,
+                    priority_i,
                     max_retries,
                     timeout_seconds,
                     now,
@@ -230,7 +246,12 @@ class JobQueue:
 
     def claim(self, worker_id: str) -> Optional[Job]:
         """
-        Atomically claim the oldest available pending job for *worker_id*.
+        Atomically claim the next available pending job for *worker_id*.
+
+        Selection order:
+        1. highest *priority* first
+        2. lowest *id* (FIFO) among equal priorities
+        only rows with ``available_at <= now`` and ``status = pending``.
 
         Uses BEGIN IMMEDIATE so concurrent workers serialize claim attempts.
         Only one worker wins for a given row.
@@ -245,7 +266,7 @@ class JobQueue:
                 """
                 SELECT id FROM jobs
                 WHERE status = 'pending' AND available_at <= ?
-                ORDER BY id ASC
+                ORDER BY priority DESC, id ASC
                 LIMIT 1
                 """,
                 (now,),
