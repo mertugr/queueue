@@ -16,7 +16,7 @@ Ideas and planned work for **queueue**. Ordering is approximate priority.
 - [ ] **Dead-letter queue** — move exhausted failures to a DLQ table with redrive API.
 - [x] **Idempotency keys** — every job has a unique key; re-submit never creates a duplicate.
 - [ ] **Metrics** — Prometheus-friendly counters (enqueued, claimed, succeeded, failed, duration histograms).
-- [ ] **Admin CLI** — `requeue`, `purge`, `export` commands.
+- [x] **Admin CLI (partial)** — `purge` command; still TODO: `requeue`, `export`.
 
 ## Multi-worker / multi-host
 

@@ -129,6 +129,63 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_purge(args: argparse.Namespace) -> int:
+    """Delete finished (or selected) jobs from the database."""
+    if args.all and args.status:
+        print("use either --all or --status, not both", file=sys.stderr)
+        return 2
+
+    if args.all:
+        statuses = [
+            JobStatus.PENDING,
+            JobStatus.SUCCEEDED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        ]
+        if args.include_running:
+            statuses.append(JobStatus.RUNNING)
+    elif args.status:
+        statuses = [JobStatus(s) for s in args.status]
+    else:
+        # Safe default: historical / terminal cleanup only
+        statuses = None
+
+    # Safety: destructive ops that touch live queue need --yes
+    dangerous = False
+    if args.all:
+        dangerous = True
+    elif args.status:
+        dangerous = any(
+            s in ("pending", "running") for s in args.status
+        )
+    if dangerous and not args.yes:
+        print(
+            "refusing destructive purge without --yes "
+            "(pending/running/--all require confirmation)",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        with JobQueue(args.db) as q:
+            result = q.purge(
+                statuses=statuses,
+                include_running=args.include_running,
+            )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    total = result.get("total", 0)
+    print(f"purged {total} job(s)")
+    for k, v in result.items():
+        if k == "total":
+            continue
+        if v:
+            print(f"  {k}: {v}")
+    return 0
+
+
 def cmd_work(args: argparse.Namespace) -> int:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -164,7 +221,7 @@ def cmd_handlers(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="queueue",
-        description="SQLite-backed job queue — submit, inspect, cancel, and work jobs.",
+        description="SQLite-backed job queue — submit, inspect, cancel, purge, and work jobs.",
     )
     parser.add_argument("--version", action="version", version=f"queueue {__version__}")
     parser.add_argument(
@@ -241,6 +298,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stats = sub.add_parser("stats", help="print queue counts by status")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_purge = sub.add_parser(
+        "purge",
+        help="delete jobs from the queue (default: succeeded/failed/cancelled)",
+    )
+    p_purge.add_argument(
+        "--status",
+        action="append",
+        choices=[s.value for s in JobStatus],
+        help="status to purge (repeatable); default is terminal statuses only",
+    )
+    p_purge.add_argument(
+        "--all",
+        action="store_true",
+        help="purge pending + terminal jobs (not running unless --include-running)",
+    )
+    p_purge.add_argument(
+        "--include-running",
+        action="store_true",
+        help="also delete running jobs (dangerous; requires --yes with --all/--status running)",
+    )
+    p_purge.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="confirm destructive purge of pending/running/--all",
+    )
+    p_purge.set_defaults(func=cmd_purge)
 
     p_work = sub.add_parser("work", help="run a worker process")
     p_work.add_argument("--worker-id", default=None, help="stable worker id (optional)")
