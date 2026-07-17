@@ -18,7 +18,8 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 | **Purge** | Delete terminal (or selected) jobs to clean the database |
 | **Graceful shutdown** | Stop claiming; finish in-flight work; release unprocessed claims |
 | **Crash recovery** | Heartbeat leases + claim tokens; dead workers' jobs are reclaimed once |
-| **CLI** | `submit`, `list`, `status`, `cancel`, `stats`, `work`, `handlers` |
+| **Supervisor** | Spawn N worker processes, restart crashes, clean multi-worker shutdown |
+| **CLI** | `submit`, `list`, `status`, `cancel`, `stats`, `purge`, `work`, `supervise`, `handlers` |
 
 ### Job lifecycle
 
@@ -37,6 +38,7 @@ pending ──cancel──► cancelled
 - **Never lose a job on graceful shutdown** — unprocessed claims are released to `pending`; in-flight jobs are allowed to finish.
 - **Never run twice under normal operation** — claim is exclusive; complete/fail require matching `worker_id`.
 - **Crash safety** — workers heartbeat while processing; expired leases requeue to `pending` with claim-token fencing so a dead worker cannot double-complete (`--stale-after`, default 30s).
+- **Supervised pools** — `queueue supervise -n N` restarts dead workers and requeues their in-flight jobs immediately; shutdown SIGTERMs the pool then SIGKILLs stragglers (no orphans).
 
 ## Install
 
@@ -81,6 +83,9 @@ queueue work --max-jobs 10
 
 # Or leave it running
 queueue work --poll-interval 0.5
+
+# Supervise a pool of 4 workers (restart on crash; Ctrl+C stops all cleanly)
+queueue supervise -n 4
 ```
 
 Database path defaults to `queueue.db` in the current directory, or `$QUEUEUE_DB`.
@@ -115,6 +120,12 @@ with JobQueue("queueue.db") as q:
 with Worker("queueue.db") as worker:
     worker.install_signal_handlers()  # SIGINT / SIGTERM
     worker.run()  # until shutdown
+
+# Or supervise a process pool:
+from queueue import Supervisor
+
+sup = Supervisor("queueue.db", num_workers=4)
+sup.run()  # SIGINT/SIGTERM stops all workers cleanly
 ```
 
 ### Built-in handlers
@@ -139,6 +150,10 @@ queueue [--db PATH] purge [--status STATUS] [--all] [--include-running] [-y]
 queueue [--db PATH] stats
 queueue [--db PATH] work [--worker-id ID] [--poll-interval SEC] [--max-jobs N]
                          [--stale-after SEC] [--no-recover] [-v]
+queueue [--db PATH] supervise [-n N] [--poll-interval SEC] [--stale-after SEC]
+                              [--restart-delay SEC] [--max-restarts N]
+                              [--shutdown-timeout SEC] [--monitor-interval SEC]
+                              [--worker-id-prefix PREFIX] [--no-recover] [-v]
 queueue [--db PATH] handlers
 ```
 

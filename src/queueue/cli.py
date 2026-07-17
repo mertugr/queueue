@@ -14,6 +14,7 @@ from queueue import __version__
 from queueue.handlers import list_handlers
 from queueue.models import Job, JobStatus
 from queueue.queue import JobQueue
+from queueue.supervisor import Supervisor
 from queueue.worker import Worker
 
 DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
@@ -230,6 +231,36 @@ def cmd_work(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_supervise(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    import queueue.handlers  # noqa: F401
+
+    supervisor = Supervisor(
+        args.db,
+        num_workers=args.workers,
+        poll_interval=args.poll_interval,
+        stale_after_seconds=args.stale_after,
+        recover_stale=not args.no_recover,
+        restart_delay=args.restart_delay,
+        max_restarts=args.max_restarts,
+        shutdown_timeout=args.shutdown_timeout,
+        monitor_interval=args.monitor_interval,
+        worker_id_prefix=args.worker_id_prefix,
+    )
+    print(
+        f"supervising {args.workers} worker(s) on {args.db} "
+        f"(Ctrl+C for graceful shutdown)",
+        flush=True,
+    )
+    supervisor.run()
+    print("supervisor exited", flush=True)
+    return 0
+
+
 def cmd_handlers(_args: argparse.Namespace) -> int:
     import queueue.handlers  # noqa: F401
 
@@ -244,7 +275,7 @@ def cmd_handlers(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="queueue",
-        description="SQLite-backed job queue — submit, inspect, cancel, purge, and work jobs.",
+        description="SQLite-backed job queue — submit, inspect, cancel, purge, work, and supervise jobs.",
     )
     parser.add_argument("--version", action="version", version=f"queueue {__version__}")
     parser.add_argument(
@@ -390,6 +421,67 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_work.add_argument("--verbose", "-v", action="store_true")
     p_work.set_defaults(func=cmd_work)
+
+
+    p_supervise = sub.add_parser(
+        "supervise",
+        help="run a supervisor that spawns and restarts a pool of worker processes",
+    )
+    p_supervise.add_argument(
+        "-n",
+        "--workers",
+        type=int,
+        default=2,
+        help="number of worker processes (default: 2)",
+    )
+    p_supervise.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.5,
+        help="seconds between idle polls in each worker (default: 0.5)",
+    )
+    p_supervise.add_argument(
+        "--stale-after",
+        type=float,
+        default=300.0,
+        help="requeue running jobs older than this many seconds (default: 300)",
+    )
+    p_supervise.add_argument(
+        "--no-recover",
+        action="store_true",
+        help="do not requeue stale running jobs inside workers",
+    )
+    p_supervise.add_argument(
+        "--restart-delay",
+        type=float,
+        default=0.5,
+        help="seconds to wait before restarting a crashed worker (default: 0.5)",
+    )
+    p_supervise.add_argument(
+        "--max-restarts",
+        type=int,
+        default=None,
+        help="max restarts per worker slot (default: unlimited)",
+    )
+    p_supervise.add_argument(
+        "--shutdown-timeout",
+        type=float,
+        default=30.0,
+        help="seconds to wait for workers to exit on SIGTERM before SIGKILL (default: 30)",
+    )
+    p_supervise.add_argument(
+        "--monitor-interval",
+        type=float,
+        default=0.5,
+        help="seconds between liveness checks (default: 0.5)",
+    )
+    p_supervise.add_argument(
+        "--worker-id-prefix",
+        default=None,
+        help="prefix for stable worker ids (default: auto)",
+    )
+    p_supervise.add_argument("--verbose", "-v", action="store_true")
+    p_supervise.set_defaults(func=cmd_supervise)
 
     p_handlers = sub.add_parser("handlers", help="list registered job handlers")
     p_handlers.set_defaults(func=cmd_handlers)
