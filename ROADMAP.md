@@ -14,7 +14,7 @@ Ideas and planned work for **queueue**. Ordering is approximate priority.
 
 - [ ] **Heartbeat / lease renewal** — long-running jobs refresh `claimed_at` so stale recovery does not steal live work.
 - [ ] **Dead-letter queue** — move exhausted failures to a DLQ table with redrive API.
-- [ ] **Idempotency keys** — optional unique key to dedupe enqueue within a window.
+- [x] **Idempotency keys** — every job has a unique key; re-submit never creates a duplicate.
 - [ ] **Metrics** — Prometheus-friendly counters (enqueued, claimed, succeeded, failed, duration histograms).
 - [ ] **Admin CLI** — `requeue`, `purge`, `export` commands.
 

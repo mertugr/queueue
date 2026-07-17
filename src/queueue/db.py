@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Union
 
@@ -11,6 +12,7 @@ PathLike = Union[str, Path]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_key         TEXT    NOT NULL,
     job_type        TEXT    NOT NULL,
     payload         TEXT    NOT NULL DEFAULT '{}',
     status          TEXT    NOT NULL DEFAULT 'pending'
@@ -26,6 +28,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at      TEXT    NOT NULL,
     available_at    TEXT    NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_key
+    ON jobs (job_key);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_claim
     ON jobs (status, available_at, id)
@@ -60,6 +65,32 @@ def connect(db_path: PathLike) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r["name"] if isinstance(r, sqlite3.Row) else r[1] for r in rows}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add job_key to pre-key schema databases and enforce uniqueness."""
+    cols = _table_columns(conn, "jobs")
+    if not cols:
+        return
+    if "job_key" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN job_key TEXT")
+        rows = conn.execute("SELECT id FROM jobs WHERE job_key IS NULL OR job_key = ''").fetchall()
+        for row in rows:
+            job_id = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+            conn.execute(
+                "UPDATE jobs SET job_key = ? WHERE id = ?",
+                (f"migrated-{job_id}-{uuid.uuid4().hex[:12]}", job_id),
+            )
+    # Ensure unique index exists (safe if already created by SCHEMA).
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_key ON jobs (job_key)"
+    )
+
+
 def init_db(conn: sqlite3.Connection) -> None:
-    """Create schema if it does not exist."""
+    """Create schema if it does not exist and apply lightweight migrations."""
     conn.executescript(SCHEMA)
+    _migrate(conn)

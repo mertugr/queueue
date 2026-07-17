@@ -9,6 +9,7 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 | Feature | Description |
 |--------|-------------|
 | **Enqueue** | Submit jobs with type, JSON payload, max retries, timeout, optional delay |
+| **Unique keys** | Every job has a key; re-submitting the same key never creates a duplicate |
 | **Atomic claim** | `BEGIN IMMEDIATE` + status check so only one worker owns a job |
 | **Retries** | Failed jobs return to `pending` until attempts are exhausted |
 | **Per-job timeout** | Handler runs in a thread pool with `future.result(timeout=…)` |
@@ -51,6 +52,7 @@ Requires **Python 3.10+**. No runtime dependencies beyond the stdlib.
 ```bash
 # Submit a job (built-in "echo" handler)
 queueue submit echo -p '{"message":"hello"}'
+queueue submit echo -k order-42 -p '{"message":"hello"}'  # idempotent by key
 
 # List jobs
 queueue list
@@ -91,10 +93,11 @@ with JobQueue("queueue.db") as q:
     job = q.enqueue(
         "resize_image",
         {"path": "/tmp/a.png"},
+        key="resize:/tmp/a.png",  # unique; re-submit returns same job
         max_retries=3,
         timeout_seconds=30,
     )
-    print(job.id, job.status)
+    print(job.id, job.key, job.status)
 
 with Worker("queueue.db") as worker:
     worker.install_signal_handlers()  # SIGINT / SIGTERM
@@ -114,7 +117,7 @@ Register your own with `@register("my_type")`.
 ## CLI reference
 
 ```
-queueue [--db PATH] submit TYPE [-p JSON] [--max-retries N] [--timeout SEC] [--delay SEC]
+queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--fail-if-exists] [--max-retries N] [--timeout SEC] [--delay SEC]
 queueue [--db PATH] list [--status STATUS] [--limit N] [-v]
 queueue [--db PATH] status JOB_ID [--stats]
 queueue [--db PATH] cancel JOB_ID

@@ -22,6 +22,7 @@ DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
 def _fmt_job(job: Job, verbose: bool = False) -> str:
     base = (
         f"#{job.id:<6} {job.status.value:<10} type={job.job_type:<12} "
+        f"key={job.key} "
         f"attempts={job.attempts}/{job.max_retries + 1} "
         f"timeout={job.timeout_seconds}s"
     )
@@ -29,6 +30,7 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
         return base
     lines = [
         base,
+        f"  key={job.key}",
         f"  created={job.created_at} updated={job.updated_at}",
         f"  available_at={job.available_at}",
         f"  payload={json.dumps(job.payload)}",
@@ -43,18 +45,34 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
+    from queueue.models import DuplicateJobError
+
     payload = {}
     if args.payload:
         payload = json.loads(args.payload)
-    with JobQueue(args.db) as q:
-        job = q.enqueue(
-            args.type,
-            payload,
-            max_retries=args.max_retries,
-            timeout_seconds=args.timeout,
-            delay_seconds=args.delay,
-        )
-    print(f"enqueued job #{job.id} type={job.job_type} status={job.status.value}")
+    on_duplicate = "error" if args.fail_if_exists else "return_existing"
+    try:
+        with JobQueue(args.db) as q:
+            existed = (
+                q.get_by_key(args.key) is not None if args.key else False
+            )
+            job = q.enqueue(
+                args.type,
+                payload,
+                key=args.key,
+                max_retries=args.max_retries,
+                timeout_seconds=args.timeout,
+                delay_seconds=args.delay,
+                on_duplicate=on_duplicate,
+            )
+    except DuplicateJobError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    action = "exists" if existed else "enqueued"
+    print(
+        f"{action} job #{job.id} key={job.key} "
+        f"type={job.job_type} status={job.status.value}"
+    )
     return 0
 
 
@@ -180,6 +198,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="delay before job becomes available (seconds)",
+    )
+    p_submit.add_argument(
+        "--key",
+        "-k",
+        default=None,
+        help="unique job key (idempotent submit; auto-generated if omitted)",
+    )
+    p_submit.add_argument(
+        "--fail-if-exists",
+        action="store_true",
+        help="exit with error if a job with the same key already exists",
     )
     p_submit.set_defaults(func=cmd_submit)
 

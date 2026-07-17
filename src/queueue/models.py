@@ -24,11 +24,23 @@ class JobStatus(str, Enum):
         return self in self.terminal()
 
 
+class DuplicateJobError(ValueError):
+    """Raised when enqueue is called with a key that already exists and on_duplicate='error'."""
+
+    def __init__(self, key: str, existing_id: int):
+        self.key = key
+        self.existing_id = existing_id
+        super().__init__(
+            f"job with key={key!r} already exists (id={existing_id})"
+        )
+
+
 @dataclass(frozen=True)
 class Job:
     """Immutable snapshot of a job row."""
 
     id: int
+    key: str
     job_type: str
     payload: dict[str, Any]
     status: JobStatus
