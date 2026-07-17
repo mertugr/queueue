@@ -51,7 +51,9 @@ class Job:
     result: Optional[str]
     error: Optional[str]
     worker_id: Optional[str]
+    claim_token: Optional[str]
     claimed_at: Optional[str]
+    heartbeat_at: Optional[str]
     created_at: str
     updated_at: str
     available_at: str

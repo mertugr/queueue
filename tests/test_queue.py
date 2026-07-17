@@ -65,14 +65,23 @@ def test_complete_only_by_owner(queue: JobQueue):
     job = queue.enqueue("echo", {})
     claimed = queue.claim("owner")
     assert claimed is not None
+    assert claimed.claim_token
 
     # Wrong worker cannot complete
-    assert queue.complete(job.id, "other", result="nope") is None
+    assert queue.complete(
+        job.id, "other", result="nope", claim_token=claimed.claim_token
+    ) is None
+    # Wrong token cannot complete
+    assert queue.complete(
+        job.id, "owner", result="nope", claim_token="wrong-token"
+    ) is None
     still = queue.get(job.id)
     assert still is not None
     assert still.status == JobStatus.RUNNING
 
-    done = queue.complete(job.id, "owner", result={"ok": True})
+    done = queue.complete(
+        job.id, "owner", result={"ok": True}, claim_token=claimed.claim_token
+    )
     assert done is not None
     assert done.status == JobStatus.SUCCEEDED
     assert done.result is not None
@@ -87,7 +96,9 @@ def test_fail_requeues_until_max_retries(queue: JobQueue):
         claimed = queue.claim("w")
         assert claimed is not None
         assert claimed.attempts == attempt
-        failed = queue.fail(job.id, "w", error=f"boom-{attempt}")
+        failed = queue.fail(
+            job.id, "w", error=f"boom-{attempt}", claim_token=claimed.claim_token
+        )
         assert failed is not None
         assert failed.status == JobStatus.PENDING
         assert failed.error == f"boom-{attempt}"
@@ -96,7 +107,9 @@ def test_fail_requeues_until_max_retries(queue: JobQueue):
     claimed = queue.claim("w")
     assert claimed is not None
     assert claimed.attempts == 3
-    terminal = queue.fail(job.id, "w", error="final")
+    terminal = queue.fail(
+        job.id, "w", error="final", claim_token=claimed.claim_token
+    )
     assert terminal is not None
     assert terminal.status == JobStatus.FAILED
     assert terminal.error == "final"
@@ -105,8 +118,11 @@ def test_fail_requeues_until_max_retries(queue: JobQueue):
 
 def test_fail_with_requeue_false_marks_failed(queue: JobQueue):
     job = queue.enqueue("echo", {}, max_retries=5)
-    queue.claim("w")
-    out = queue.fail(job.id, "w", error="hard fail", requeue=False)
+    claimed = queue.claim("w")
+    assert claimed is not None
+    out = queue.fail(
+        job.id, "w", error="hard fail", requeue=False, claim_token=claimed.claim_token
+    )
     assert out is not None
     assert out.status == JobStatus.FAILED
 
@@ -131,8 +147,9 @@ def test_release_returns_to_pending(queue: JobQueue):
     claimed = queue.claim("w")
     assert claimed is not None
     assert claimed.attempts == 1
+    assert claimed.claim_token
 
-    released = queue.release(job.id, "w")
+    released = queue.release(job.id, "w", claim_token=claimed.claim_token)
     assert released is not None
     assert released.status == JobStatus.PENDING
     assert released.worker_id is None
@@ -140,8 +157,12 @@ def test_release_returns_to_pending(queue: JobQueue):
     assert released.attempts == 0
 
     # Wrong owner cannot release
-    queue.claim("w2")
-    assert queue.release(job.id, "w") is None
+    claimed2 = queue.claim("w2")
+    assert claimed2 is not None
+    assert queue.release(job.id, "w", claim_token=claimed2.claim_token) is None
+    assert queue.release(
+        job.id, "w2", claim_token="bad"
+    ) is None
 
 
 def test_list_and_stats(queue: JobQueue):
@@ -150,7 +171,7 @@ def test_list_and_stats(queue: JobQueue):
     queue.enqueue("echo", {})
     claimed = queue.claim("w")
     assert claimed is not None
-    queue.complete(claimed.id, "w", "ok")
+    queue.complete(claimed.id, "w", "ok", claim_token=claimed.claim_token)
 
     all_jobs = queue.list_jobs(limit=10)
     assert len(all_jobs) == 3
@@ -174,8 +195,8 @@ def test_requeue_stale(queue: JobQueue, db_path):
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
     queue._conn.execute(
-        "UPDATE jobs SET claimed_at = ? WHERE id = ?",
-        (old, job.id),
+        "UPDATE jobs SET claimed_at = ?, heartbeat_at = ? WHERE id = ?",
+        (old, old, job.id),
     )
 
     ids = queue.requeue_stale(stale_after_seconds=60)
@@ -227,4 +248,4 @@ def test_fifo_claim_order(queue: JobQueue):
         claimed = queue.claim("w")
         assert claimed is not None
         assert claimed.id == expected
-        queue.complete(claimed.id, "w", "ok")
+        queue.complete(claimed.id, "w", "ok", claim_token=claimed.claim_token)

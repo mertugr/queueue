@@ -17,7 +17,7 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 | **Cancel** | Cancel pending jobs via API or CLI |
 | **Purge** | Delete terminal (or selected) jobs to clean the database |
 | **Graceful shutdown** | Stop claiming; finish in-flight work; release unprocessed claims |
-| **Crash recovery** | Requeue stale `running` jobs whose claim has expired |
+| **Crash recovery** | Heartbeat leases + claim tokens; dead workers' jobs are reclaimed once |
 | **CLI** | `submit`, `list`, `status`, `cancel`, `stats`, `work`, `handlers` |
 
 ### Job lifecycle
@@ -36,7 +36,7 @@ pending ──cancel──► cancelled
 
 - **Never lose a job on graceful shutdown** — unprocessed claims are released to `pending`; in-flight jobs are allowed to finish.
 - **Never run twice under normal operation** — claim is exclusive; complete/fail require matching `worker_id`.
-- **Crash safety** — workers requeue jobs stuck in `running` past `--stale-after` (default 300s).
+- **Crash safety** — workers heartbeat while processing; expired leases requeue to `pending` with claim-token fencing so a dead worker cannot double-complete (`--stale-after`, default 30s).
 
 ## Install
 
@@ -63,6 +63,10 @@ queueue list --status pending -v
 
 # Inspect one job
 queueue status 1 --stats
+
+# Job counts by status
+queueue stats
+queueue stats --json --pretty
 
 # Cancel a pending job
 queueue cancel 1

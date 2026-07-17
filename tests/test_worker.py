@@ -196,7 +196,7 @@ def test_stale_recovery_on_run_once(db_path):
         old = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime(
             "%Y-%m-%dT%H:%M:%S.%fZ"
         )
-        q._conn.execute("UPDATE jobs SET claimed_at = ? WHERE id = ?", (old, job.id))
+        q._conn.execute("UPDATE jobs SET claimed_at = ?, heartbeat_at = ? WHERE id = ?", (old, old, job.id))
 
     with Worker(db_path, stale_after_seconds=10, poll_interval=0.02) as w:
         # Should requeue stale then claim and complete

@@ -73,7 +73,7 @@ def test_duplicate_after_success_still_idempotent(queue: JobQueue):
     job = queue.enqueue("echo", {}, key="once")
     claimed = queue.claim("w")
     assert claimed is not None
-    queue.complete(job.id, "w", "ok")
+    queue.complete(job.id, "w", "ok", claim_token=claimed.claim_token)
     again = queue.enqueue("fail", {"no": True}, key="once")
     assert again.id == job.id
     assert again.status == JobStatus.SUCCEEDED
@@ -82,19 +82,28 @@ def test_duplicate_after_success_still_idempotent(queue: JobQueue):
 
 def test_concurrent_same_key_only_one_row(db_path):
     """Many threads submit the same key; exactly one job row exists."""
+    # Initialize schema once so concurrent opens do not race on DDL.
+    with JobQueue(db_path) as q:
+        pass
+
     barrier = threading.Barrier(8)
     results: list[int] = []
     lock = threading.Lock()
+    errors: list[BaseException] = []
 
     def worker():
-        q = JobQueue(db_path)
         try:
-            barrier.wait(timeout=5)
-            job = q.enqueue("echo", {"t": threading.get_ident()}, key="race-key")
+            q = JobQueue(db_path)
+            try:
+                barrier.wait(timeout=10)
+                job = q.enqueue("echo", {"t": threading.get_ident()}, key="race-key")
+                with lock:
+                    results.append(job.id)
+            finally:
+                q.close()
+        except BaseException as e:
             with lock:
-                results.append(job.id)
-        finally:
-            q.close()
+                errors.append(e)
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for t in threads:
@@ -102,6 +111,7 @@ def test_concurrent_same_key_only_one_row(db_path):
     for t in threads:
         t.join(timeout=10)
 
+    assert not errors, f"worker errors: {errors}"
     assert len(results) == 8
     assert len(set(results)) == 1
     with JobQueue(db_path) as q:

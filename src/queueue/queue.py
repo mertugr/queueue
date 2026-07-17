@@ -30,6 +30,9 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         priority = int(row["priority"])
     else:
         priority = DEFAULT_PRIORITY
+    keys = row.keys()
+    claim_token = row["claim_token"] if "claim_token" in keys else None
+    heartbeat_at = row["heartbeat_at"] if "heartbeat_at" in keys else None
     return Job(
         id=row["id"],
         key=key,
@@ -43,7 +46,9 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         result=row["result"],
         error=row["error"],
         worker_id=row["worker_id"],
+        claim_token=claim_token,
         claimed_at=row["claimed_at"],
+        heartbeat_at=heartbeat_at,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         available_at=row["available_at"],
@@ -276,18 +281,21 @@ class JobQueue:
                 return None
 
             job_id = row["id"]
+            claim_token = uuid.uuid4().hex
             cur = self._conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'running',
                     worker_id = ?,
+                    claim_token = ?,
                     claimed_at = ?,
+                    heartbeat_at = ?,
                     attempts = attempts + 1,
                     updated_at = ?,
                     error = NULL
                 WHERE id = ? AND status = 'pending'
                 """,
-                (worker_id, now, now, job_id),
+                (worker_id, claim_token, now, now, now, job_id),
             )
             if cur.rowcount != 1:
                 # Lost a race (should be rare under BEGIN IMMEDIATE) — retry next loop.
@@ -305,8 +313,22 @@ class JobQueue:
 
     # ------------------------------------------------------------------ complete / fail / requeue
 
-    def complete(self, job_id: int, worker_id: str, result: Any = None) -> Optional[Job]:
-        """Mark a running job as succeeded. Only the claiming worker may complete it."""
+    def complete(
+        self,
+        job_id: int,
+        worker_id: str,
+        result: Any = None,
+        *,
+        claim_token: str,
+    ) -> Optional[Job]:
+        """
+        Mark a running job as succeeded.
+
+        Requires *worker_id* and *claim_token* from the active claim so a
+        crashed worker cannot complete after the job was reclaimed.
+        """
+        if not claim_token:
+            raise ValueError("claim_token must be non-empty")
         now = _utcnow()
         if result is None:
             result_str = None
@@ -325,10 +347,15 @@ class JobQueue:
                     error = NULL,
                     updated_at = ?,
                     worker_id = NULL,
-                    claimed_at = NULL
-                WHERE id = ? AND status = 'running' AND worker_id = ?
+                    claim_token = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL
+                WHERE id = ?
+                  AND status = 'running'
+                  AND worker_id = ?
+                  AND claim_token = ?
                 """,
-                (result_str, now, job_id, worker_id),
+                (result_str, now, job_id, worker_id, claim_token),
             )
             if cur.rowcount != 1:
                 self._conn.execute("COMMIT")
@@ -346,20 +373,27 @@ class JobQueue:
         worker_id: str,
         error: str,
         *,
+        claim_token: str,
         requeue: Optional[bool] = None,
         delay_seconds: float = 0.0,
     ) -> Optional[Job]:
         """
-        Record a failure for a running job owned by *worker_id*.
+        Record a failure for a running job owned by *worker_id* + *claim_token*.
 
         If retries remain (or requeue=True), job returns to pending; otherwise failed.
         """
+        if not claim_token:
+            raise ValueError("claim_token must be non-empty")
         now = _utcnow()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT * FROM jobs WHERE id = ? AND status = 'running' AND worker_id = ?",
-                (job_id, worker_id),
+                """
+                SELECT * FROM jobs
+                WHERE id = ? AND status = 'running'
+                  AND worker_id = ? AND claim_token = ?
+                """,
+                (job_id, worker_id, claim_token),
             ).fetchone()
             if row is None:
                 self._conn.execute("COMMIT")
@@ -385,11 +419,14 @@ class JobQueue:
                         error = ?,
                         updated_at = ?,
                         worker_id = NULL,
+                        claim_token = NULL,
                         claimed_at = NULL,
+                        heartbeat_at = NULL,
                         available_at = ?
-                    WHERE id = ? AND status = 'running' AND worker_id = ?
+                    WHERE id = ? AND status = 'running'
+                      AND worker_id = ? AND claim_token = ?
                     """,
-                    (error, now, available_at, job_id, worker_id),
+                    (error, now, available_at, job_id, worker_id, claim_token),
                 )
             else:
                 self._conn.execute(
@@ -399,10 +436,13 @@ class JobQueue:
                         error = ?,
                         updated_at = ?,
                         worker_id = NULL,
-                        claimed_at = NULL
-                    WHERE id = ? AND status = 'running' AND worker_id = ?
+                        claim_token = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL
+                    WHERE id = ? AND status = 'running'
+                      AND worker_id = ? AND claim_token = ?
                     """,
-                    (error, now, job_id, worker_id),
+                    (error, now, job_id, worker_id, claim_token),
                 )
 
             out = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -412,14 +452,18 @@ class JobQueue:
             self._conn.execute("ROLLBACK")
             raise
 
-    def release(self, job_id: int, worker_id: str) -> Optional[Job]:
+    def release(self, job_id: int, worker_id: str, *, claim_token: str) -> Optional[Job]:
         """
         Return a running job to pending without counting an extra failure.
 
         Used for graceful shutdown: job was claimed but must not be lost and
         must not be marked failed so another worker can pick it up.
         Decrements attempts so a pure shutdown release does not burn a retry.
+        Requires *claim_token* so a fenced (reclaimed) job cannot be released
+        by a dead worker.
         """
+        if not claim_token:
+            raise ValueError("claim_token must be non-empty")
         now = _utcnow()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -429,12 +473,15 @@ class JobQueue:
                 SET status = 'pending',
                     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
                     worker_id = NULL,
+                    claim_token = NULL,
                     claimed_at = NULL,
+                    heartbeat_at = NULL,
                     updated_at = ?,
                     available_at = ?
-                WHERE id = ? AND status = 'running' AND worker_id = ?
+                WHERE id = ? AND status = 'running'
+                  AND worker_id = ? AND claim_token = ?
                 """,
-                (now, now, job_id, worker_id),
+                (now, now, job_id, worker_id, claim_token),
             )
             if cur.rowcount != 1:
                 self._conn.execute("COMMIT")
@@ -546,11 +593,57 @@ class JobQueue:
 
     # ------------------------------------------------------------------ recovery
 
-    def requeue_stale(self, stale_after_seconds: float = 300.0) -> list[int]:
+    def heartbeat(
+        self,
+        job_id: int,
+        worker_id: str,
+        *,
+        claim_token: str,
+    ) -> bool:
         """
-        Requeue running jobs whose claim is older than *stale_after_seconds*.
+        Refresh the lease for a running job.
 
-        Protects against worker crashes that leave jobs stuck in 'running'.
+        Returns True if this worker still owns the claim (token matches).
+        Returns False if the job was reclaimed or is no longer running —
+        the worker must stop processing and must not complete the job.
+        """
+        if not claim_token:
+            raise ValueError("claim_token must be non-empty")
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET heartbeat_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'running'
+                  AND worker_id = ?
+                  AND claim_token = ?
+                """,
+                (now, now, job_id, worker_id, claim_token),
+            )
+            ok = cur.rowcount == 1
+            self._conn.execute("COMMIT")
+            return ok
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def requeue_stale(self, stale_after_seconds: float = 30.0) -> list[int]:
+        """
+        Requeue running jobs whose lease has expired (crash recovery).
+
+        A job is stale when its last *heartbeat_at* (or *claimed_at* if no
+        heartbeat was recorded) is older than *stale_after_seconds*.
+
+        On requeue:
+        - status returns to ``pending`` so another worker can finish the work
+        - *claim_token* is cleared so the dead worker cannot complete later
+        - *attempts* is decremented (crash is not a job failure)
+        - never creates a second row; only one claim is active at a time
+
         Returns the list of requeued job ids.
         """
         if stale_after_seconds <= 0:
@@ -564,25 +657,33 @@ class JobQueue:
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            # Prefer heartbeat_at; fall back to claimed_at for partially migrated rows.
             rows = self._conn.execute(
                 """
                 SELECT id FROM jobs
-                WHERE status = 'running' AND claimed_at IS NOT NULL AND claimed_at < ?
+                WHERE status = 'running'
+                  AND (
+                    (heartbeat_at IS NOT NULL AND heartbeat_at < ?)
+                    OR (heartbeat_at IS NULL AND claimed_at IS NOT NULL AND claimed_at < ?)
+                  )
                 """,
-                (cutoff,),
+                (cutoff, cutoff),
             ).fetchall()
-            ids = [r["id"] for r in rows]
+            ids = [int(r["id"]) for r in rows]
             if ids:
                 placeholders = ",".join("?" * len(ids))
                 self._conn.execute(
                     f"""
                     UPDATE jobs
                     SET status = 'pending',
+                        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
                         worker_id = NULL,
+                        claim_token = NULL,
                         claimed_at = NULL,
+                        heartbeat_at = NULL,
                         updated_at = ?,
                         available_at = ?,
-                        error = COALESCE(error, 'requeued: stale claim')
+                        error = 'requeued: worker lease expired (crash recovery)'
                     WHERE id IN ({placeholders}) AND status = 'running'
                     """,
                     [now, now, *ids],
