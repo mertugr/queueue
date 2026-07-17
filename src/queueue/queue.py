@@ -339,6 +339,50 @@ class JobQueue:
             self._conn.execute("ROLLBACK")
             raise
 
+    def requeue_by_worker(self, worker_id: str) -> list[int]:
+        """
+        Requeue all running jobs owned by *worker_id*.
+
+        Used when a worker process crashes: in-flight jobs must not stay
+        stuck in ``running`` until the stale-claim timeout. Attempts are
+        restored so the crash does not burn a retry.
+        """
+        if not worker_id:
+            raise ValueError("worker_id must be non-empty")
+
+        now = _utcnow()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status = 'running' AND worker_id = ?
+                """,
+                (worker_id,),
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                self._conn.execute(
+                    f"""
+                    UPDATE jobs
+                    SET status = 'pending',
+                        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                        worker_id = NULL,
+                        claimed_at = NULL,
+                        updated_at = ?,
+                        available_at = ?,
+                        error = COALESCE(error, 'requeued: worker process died')
+                    WHERE id IN ({placeholders}) AND status = 'running' AND worker_id = ?
+                    """,
+                    [now, now, *ids, worker_id],
+                )
+            self._conn.execute("COMMIT")
+            return ids
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
     # ------------------------------------------------------------------ cancel
 
     def cancel(self, job_id: int) -> Optional[Job]:
