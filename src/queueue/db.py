@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     result          TEXT,
     error           TEXT,
     worker_id       TEXT,
+    claim_token     TEXT,
     claimed_at      TEXT,
+    heartbeat_at    TEXT,
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL,
     available_at    TEXT    NOT NULL
@@ -48,7 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status
     ON jobs (status);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_running
-    ON jobs (status, claimed_at)
+    ON jobs (status, heartbeat_at, claimed_at)
     WHERE status = 'running';
 """
 
@@ -94,6 +96,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     - job_key (unique) for pre-key schemas
     - priority (default 0) for pre-priority schemas
     - claim index rebuilt for priority-aware ordering
+    - claim_token / heartbeat_at for crash recovery fencing
     """
     if not _table_exists(conn, "jobs"):
         return
@@ -130,13 +133,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
         f"UPDATE jobs SET priority = {int(DEFAULT_PRIORITY)} WHERE priority IS NULL"
     )
 
+    # --- claim fencing / crash recovery ---
+    if "claim_token" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN claim_token TEXT")
+        cols = _table_columns(conn, "jobs")
+    if "heartbeat_at" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT")
+        cols = _table_columns(conn, "jobs")
+
 
 def _ensure_indexes(conn: sqlite3.Connection) -> None:
-    """Create/rebuild indexes after columns are known to exist."""
+    """Create indexes after columns are known to exist (idempotent, no DROP)."""
     if not _table_exists(conn, "jobs"):
         return
-    # Rebuild claim index so priority-aware ORDER BY can use it.
-    conn.execute("DROP INDEX IF EXISTS idx_jobs_claim")
+    # CREATE IF NOT EXISTS only — avoid DROP on every open (locks under concurrency).
     conn.executescript(INDEXES_SQL)
 
 

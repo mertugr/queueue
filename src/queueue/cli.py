@@ -123,9 +123,32 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    """Report job counts by status (and total)."""
     with JobQueue(args.db) as q:
-        for k, v in q.stats().items():
-            print(f"{k}: {v}")
+        stats = q.stats()
+
+    # Stable status order, then total last.
+    order = [s.value for s in JobStatus] + ["total"]
+    if args.json:
+        import json as _json
+
+        # Preserve key order for readability
+        payload = {k: int(stats.get(k, 0)) for k in order}
+        print(_json.dumps(payload, indent=2 if args.pretty else None))
+        return 0
+
+    total = int(stats.get("total", 0))
+    print(f"queue stats  db={args.db}")
+    print(f"{'status':<12} {'count':>10} {'pct':>8}")
+    print("-" * 32)
+    for key in order:
+        if key == "total":
+            continue
+        count = int(stats.get(key, 0))
+        pct = (100.0 * count / total) if total else 0.0
+        print(f"{key:<12} {count:>10} {pct:>7.1f}%")
+    print("-" * 32)
+    print(f"{'total':<12} {total:>10}")
     return 0
 
 
@@ -296,7 +319,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("job_id", type=int)
     p_cancel.set_defaults(func=cmd_cancel)
 
-    p_stats = sub.add_parser("stats", help="print queue counts by status")
+    p_stats = sub.add_parser(
+        "stats",
+        help="report job counts by status (pending/running/succeeded/failed/cancelled)",
+    )
+    p_stats.add_argument(
+        "--json",
+        action="store_true",
+        help="emit counts as JSON",
+    )
+    p_stats.add_argument(
+        "--pretty",
+        action="store_true",
+        help="pretty-print JSON (with --json)",
+    )
     p_stats.set_defaults(func=cmd_stats)
 
     p_purge = sub.add_parser(
@@ -344,8 +380,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_work.add_argument(
         "--stale-after",
         type=float,
-        default=300.0,
-        help="requeue running jobs older than this many seconds (default: 300)",
+        default=30.0,
+        help="requeue running jobs with expired lease older than this many seconds (default: 30)",
     )
     p_work.add_argument(
         "--no-recover",

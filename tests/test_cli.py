@@ -49,7 +49,10 @@ def test_cli_stats_and_handlers(db_path, capsys):
     rc = main(["--db", db, "stats"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "pending: 1" in out
+    assert "pending" in out
+    assert "total" in out
+    # table format shows count column
+    assert "1" in out
 
     rc = main(["--db", db, "handlers"])
     assert rc == 0
@@ -97,3 +100,27 @@ def test_cli_module_entrypoint(db_path):
     )
     assert result.returncode == 0
     assert "enqueued job" in result.stdout
+
+
+def test_cli_stats_table(db_path, capsys):
+    from queueue.cli import main
+    from queueue.queue import JobQueue
+
+    db = str(db_path)
+    with JobQueue(db) as q:
+        q.enqueue("echo", {}, key="p")
+        j = q.enqueue("echo", {}, key="s")
+        c = q.claim("w")
+        q.complete(c.id, "w", "ok", claim_token=c.claim_token)
+
+    assert main(["--db", db, "stats"]) == 0
+    out = capsys.readouterr().out
+    assert "pending" in out
+    assert "succeeded" in out
+    assert "total" in out
+    assert "pct" in out
+
+    assert main(["--db", db, "stats", "--json"]) == 0
+    jout = capsys.readouterr().out
+    assert '"pending"' in jout
+    assert '"total"' in jout

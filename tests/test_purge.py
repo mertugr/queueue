@@ -14,13 +14,13 @@ def test_purge_defaults_to_terminal_jobs(queue: JobQueue):
     j = queue.enqueue("echo", {}, key="to-succeed")
     c = queue.claim("w")
     assert c is not None and c.id == j.id
-    queue.complete(c.id, "w", "ok")
+    queue.complete(c.id, "w", "ok", claim_token=c.claim_token)
 
     # fail
     j = queue.enqueue("echo", {}, key="to-fail", max_retries=0)
     c = queue.claim("w")
     assert c is not None and c.id == j.id
-    queue.fail(c.id, "w", "boom", requeue=False)
+    queue.fail(c.id, "w", "boom", requeue=False, claim_token=c.claim_token)
 
     # cancel
     j = queue.enqueue("echo", {}, key="to-cancel")
@@ -43,7 +43,7 @@ def test_purge_by_status_pending(queue: JobQueue):
     s = queue.enqueue("echo", {}, key="s")
     c = queue.claim("w")
     assert c is not None and c.id == s.id
-    queue.complete(c.id, "w", "ok")
+    queue.complete(c.id, "w", "ok", claim_token=c.claim_token)
 
     queue.enqueue("echo", {}, key="p1")
     queue.enqueue("echo", {}, key="p2")
@@ -87,7 +87,7 @@ def test_purge_keeps_running(queue: JobQueue):
     done = queue.enqueue("echo", {}, key="done")
     c = queue.claim("w")
     assert c is not None and c.id == done.id
-    queue.complete(c.id, "w", "ok")
+    queue.complete(c.id, "w", "ok", claim_token=c.claim_token)
 
     queue.enqueue("echo", {}, key="pend")
 

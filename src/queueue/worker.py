@@ -6,6 +6,8 @@ import concurrent.futures
 import logging
 import signal
 import socket
+import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -18,6 +20,9 @@ from queueue.queue import JobQueue
 PathLike = Union[str, Path]
 logger = logging.getLogger(__name__)
 
+# Default lease: if no heartbeat for this long, another worker may reclaim.
+DEFAULT_STALE_AFTER_SECONDS = 30.0
+
 
 class JobTimeoutError(TimeoutError):
     """Raised when a job exceeds its timeout_seconds."""
@@ -27,13 +32,21 @@ class Worker:
     """
     Polls the queue, claims jobs, runs registered handlers with per-job timeout.
 
+    Crash recovery:
+    - While processing, the worker heartbeats the claim lease.
+    - Other workers call ``requeue_stale`` before claiming; expired leases
+      return jobs to ``pending`` with a *new* claim token on the next claim.
+    - Completing requires the active *claim_token*, so a dead worker cannot
+      finish a job after it has been reassigned (no double completion).
+
+    Note: if a worker dies mid-handler, the handler may run again on the
+    recovering worker (at-least-once execution of the handler body). The
+    queue guarantees at-most-once *finalization* (one success/failure record).
+    Make side-effecting handlers idempotent when possible.
+
     Graceful shutdown (SIGINT/SIGTERM):
     - Stops claiming new jobs.
-    - If a job is running, waits for it to finish (bounded by remaining timeout)
-      OR, if interrupt-during-claim path, releases the job back to pending so
-      it is never lost and never left 'running' for another worker to double-run.
-    - Completion and failure paths are ownership-checked (worker_id), so two
-      workers cannot both finalize the same job.
+    - Finishes in-flight work or releases unstarted claims.
     """
 
     def __init__(
@@ -42,8 +55,9 @@ class Worker:
         *,
         worker_id: Optional[str] = None,
         poll_interval: float = 0.5,
-        stale_after_seconds: float = 300.0,
+        stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
         recover_stale: bool = True,
+        heartbeat_interval: Optional[float] = None,
         on_job_start: Optional[Callable[[Job], None]] = None,
         on_job_end: Optional[Callable[[Job, Optional[Exception]], None]] = None,
     ):
@@ -52,6 +66,12 @@ class Worker:
         self.poll_interval = poll_interval
         self.stale_after_seconds = stale_after_seconds
         self.recover_stale = recover_stale
+        # Heartbeat several times per lease window.
+        self.heartbeat_interval = (
+            heartbeat_interval
+            if heartbeat_interval is not None
+            else max(0.05, stale_after_seconds / 3.0)
+        )
         self.on_job_start = on_job_start
         self.on_job_end = on_job_end
 
@@ -85,7 +105,9 @@ class Worker:
         if self.recover_stale:
             requeued = self._queue.requeue_stale(self.stale_after_seconds)
             if requeued:
-                logger.warning("requeued stale jobs: %s", requeued)
+                logger.warning(
+                    "crash recovery: requeued stale jobs %s", requeued
+                )
 
         job = self._queue.claim(self.worker_id)
         if job is None:
@@ -94,8 +116,10 @@ class Worker:
         self._current_job = job
         try:
             if self._shutdown:
-                # Claimed after shutdown began — release so another worker runs it.
-                self._queue.release(job.id, self.worker_id)
+                assert job.claim_token is not None
+                self._queue.release(
+                    job.id, self.worker_id, claim_token=job.claim_token
+                )
                 logger.info("released job %s due to shutdown", job.id)
                 return False
             self._process(job)
@@ -124,7 +148,6 @@ class Worker:
             else:
                 if self._shutdown or stop_when_empty:
                     break
-                # Idle poll
                 self._interruptible_sleep(self.poll_interval)
 
         logger.info("worker stopped worker_id=%s processed=%s", self.worker_id, processed)
@@ -132,31 +155,47 @@ class Worker:
 
     def _interruptible_sleep(self, seconds: float) -> None:
         """Sleep in short slices so shutdown is responsive."""
-        import time
-
         end = time.monotonic() + seconds
         while not self._shutdown and time.monotonic() < end:
             time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
     def _process(self, job: Job) -> None:
+        if not job.claim_token:
+            raise RuntimeError(f"job {job.id} missing claim_token after claim")
+
         logger.info(
-            "processing job id=%s type=%s attempt=%s/%s timeout=%s",
+            "processing job id=%s type=%s attempt=%s/%s timeout=%s token=%s…",
             job.id,
             job.job_type,
             job.attempts,
             job.max_retries + 1,
             job.timeout_seconds,
+            job.claim_token[:8],
         )
         if self.on_job_start:
             self.on_job_start(job)
 
         exc: Optional[Exception] = None
+        stop_hb = threading.Event()
+        hb_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(job, stop_hb),
+            name=f"hb-{job.id}",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
             result = self._execute_with_timeout(job)
-            updated = self._queue.complete(job.id, self.worker_id, result)
+            updated = self._queue.complete(
+                job.id,
+                self.worker_id,
+                result,
+                claim_token=job.claim_token,
+            )
             if updated is None:
                 logger.error(
-                    "complete failed for job %s — ownership lost or status changed",
+                    "complete failed for job %s — claim fenced or ownership lost "
+                    "(another worker may have recovered it)",
                     job.id,
                 )
             else:
@@ -170,19 +209,41 @@ class Worker:
                 job.id,
                 self.worker_id,
                 error=error_text,
+                claim_token=job.claim_token,
             )
             if updated is None:
                 logger.error(
-                    "fail/requeue failed for job %s — ownership lost or status changed",
+                    "fail/requeue failed for job %s — claim fenced or ownership lost",
                     job.id,
                 )
             else:
                 logger.info("job %s now status=%s", job.id, updated.status.value)
         finally:
+            stop_hb.set()
+            hb_thread.join(timeout=2.0)
             if self.on_job_end:
-                # Refresh job snapshot if possible
                 final = self._queue.get(job.id) or job
                 self.on_job_end(final, exc)
+
+    def _heartbeat_loop(self, job: Job, stop: threading.Event) -> None:
+        """Keep the lease alive while the job runs; exit if ownership is lost."""
+        assert job.claim_token is not None
+        while not stop.wait(self.heartbeat_interval):
+            try:
+                ok = self._queue.heartbeat(
+                    job.id,
+                    self.worker_id,
+                    claim_token=job.claim_token,
+                )
+            except Exception:
+                logger.exception("heartbeat failed for job %s", job.id)
+                return
+            if not ok:
+                logger.warning(
+                    "lost claim on job %s during heartbeat — stopping heartbeats",
+                    job.id,
+                )
+                return
 
     def _execute_with_timeout(self, job: Job) -> Any:
         handler = get_handler(job.job_type)
@@ -193,7 +254,6 @@ class Worker:
         try:
             return future.result(timeout=job.timeout_seconds)
         except concurrent.futures.TimeoutError as e:
-            # Best-effort cancel; handler thread may still be running until process exit.
             future.cancel()
             raise JobTimeoutError(
                 f"job {job.id} timed out after {job.timeout_seconds}s"
@@ -201,10 +261,15 @@ class Worker:
 
     def close(self) -> None:
         """Release resources. Call after run() returns."""
-        # If somehow still holding a job (should not happen after run_once), release it.
         if self._current_job is not None:
             try:
-                self._queue.release(self._current_job.id, self.worker_id)
+                token = self._current_job.claim_token
+                if token:
+                    self._queue.release(
+                        self._current_job.id,
+                        self.worker_id,
+                        claim_token=token,
+                    )
             except Exception:
                 logger.exception("failed to release job on close")
             self._current_job = None
