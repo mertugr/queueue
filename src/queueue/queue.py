@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import uuid
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
 from queueue.db import connect, init_db
-from queueue.models import Job, JobStatus
+from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
 
@@ -20,8 +21,13 @@ def _utcnow() -> str:
 
 def _row_to_job(row: sqlite3.Row) -> Job:
     payload = json.loads(row["payload"]) if row["payload"] else {}
+    # Keys may be missing only on broken/migrating rows; never expose empty.
+    key = row["job_key"] if "job_key" in row.keys() else None
+    if not key:
+        key = f"missing-{row['id']}"
     return Job(
         id=row["id"],
+        key=key,
         job_type=row["job_type"],
         payload=payload,
         status=JobStatus(row["status"]),
@@ -62,11 +68,21 @@ class JobQueue:
         job_type: str,
         payload: Optional[dict[str, Any]] = None,
         *,
+        key: Optional[str] = None,
         max_retries: int = 3,
         timeout_seconds: float = 60.0,
         delay_seconds: float = 0.0,
+        on_duplicate: str = "return_existing",
     ) -> Job:
-        """Insert a new pending job and return it."""
+        """
+        Insert a new pending job and return it.
+
+        Every job carries a unique *key*. If *key* is omitted, a UUID is generated.
+        Submitting the same *key* again never creates a second row:
+
+        - ``on_duplicate="return_existing"`` (default): return the existing job.
+        - ``on_duplicate="error"``: raise :class:`DuplicateJobError`.
+        """
         if not job_type:
             raise ValueError("job_type must be non-empty")
         if max_retries < 0:
@@ -75,6 +91,17 @@ class JobQueue:
             raise ValueError("timeout_seconds must be > 0")
         if delay_seconds < 0:
             raise ValueError("delay_seconds must be >= 0")
+        if on_duplicate not in ("return_existing", "error"):
+            raise ValueError(
+                "on_duplicate must be 'return_existing' or 'error'"
+            )
+
+        if key is None:
+            job_key = uuid.uuid4().hex
+        else:
+            job_key = str(key).strip()
+            if not job_key:
+                raise ValueError("key must be non-empty")
 
         now = _utcnow()
         if delay_seconds > 0:
@@ -86,25 +113,84 @@ class JobQueue:
             available_at = now
 
         payload_json = json.dumps(payload or {})
-        cur = self._conn.execute(
-            """
-            INSERT INTO jobs (
-                job_type, payload, status, attempts, max_retries,
-                timeout_seconds, created_at, updated_at, available_at
-            ) VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, ?)
-            """,
-            (job_type, payload_json, max_retries, timeout_seconds, now, now, available_at),
-        )
-        job_id = cur.lastrowid
-        assert job_id is not None
-        job = self.get(job_id)
-        assert job is not None
-        return job
+
+        # Atomic insert-or-detect under IMMEDIATE lock so concurrent submits
+        # with the same key cannot both create a row.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT * FROM jobs WHERE job_key = ?",
+                (job_key,),
+            ).fetchone()
+            if existing is not None:
+                job = _row_to_job(existing)
+                self._conn.execute("COMMIT")
+                if on_duplicate == "error":
+                    raise DuplicateJobError(job_key, job.id)
+                return job
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_key, job_type, payload, status, attempts, max_retries,
+                    timeout_seconds, created_at, updated_at, available_at
+                ) VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_key,
+                    job_type,
+                    payload_json,
+                    max_retries,
+                    timeout_seconds,
+                    now,
+                    now,
+                    available_at,
+                ),
+            )
+            job_id = cur.lastrowid
+            assert job_id is not None
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            self._conn.execute("COMMIT")
+            assert row is not None
+            return _row_to_job(row)
+        except DuplicateJobError:
+            # Already committed or rolled back above; re-raise cleanly.
+            raise
+        except sqlite3.IntegrityError:
+            # Lost a race on UNIQUE(job_key) — treat as duplicate.
+            self._conn.execute("ROLLBACK")
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE job_key = ?", (job_key,)
+            ).fetchone()
+            if row is None:
+                raise
+            job = _row_to_job(row)
+            if on_duplicate == "error":
+                raise DuplicateJobError(job_key, job.id) from None
+            return job
+        except Exception:
+            try:
+                self._conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
 
     # ------------------------------------------------------------------ read
 
     def get(self, job_id: int) -> Optional[Job]:
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return _row_to_job(row) if row else None
+
+    def get_by_key(self, key: str) -> Optional[Job]:
+        """Return the job with the given unique key, or None."""
+        if not key or not str(key).strip():
+            raise ValueError("key must be non-empty")
+        row = self._conn.execute(
+            "SELECT * FROM jobs WHERE job_key = ?",
+            (str(key).strip(),),
+        ).fetchone()
         return _row_to_job(row) if row else None
 
     def list_jobs(
