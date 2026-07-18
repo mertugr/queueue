@@ -8,9 +8,15 @@ import uuid
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
-from queueue.db import DEFAULT_PRIORITY, connect, init_db
+from queueue.db import (
+    DEFAULT_PRIORITY,
+    MAX_BULK_ENQUEUE,
+    connect,
+    init_db,
+    _table_columns,
+)
 from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
@@ -203,6 +209,245 @@ class JobQueue:
                 if on_duplicate == "error":
                     raise DuplicateJobError(job_key, job.id) from None
                 return job
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def enqueue_bulk(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        on_duplicate: Literal["return_existing", "error"] = "return_existing",
+    ) -> list[Job]:
+        """
+        Insert many pending jobs in a single ``BEGIN IMMEDIATE`` transaction.
+
+        Each *items* entry is a mapping with the same fields as :meth:`enqueue`
+        keyword arguments:
+
+        - required: ``job_type`` (or ``type`` as an alias)
+        - optional: ``payload``, ``key``, ``priority``, ``max_retries``,
+          ``timeout_seconds``, ``delay_seconds``, ``tags``
+
+        *tags* is accepted when the ``tags`` column exists; otherwise it is
+        ignored. Batch size is capped at :data:`queueue.db.MAX_BULK_ENQUEUE`.
+
+        On ``on_duplicate="error"``, a duplicate key aborts the whole batch
+        (full rollback). Empty *items* returns ``[]`` without opening a
+        transaction.
+        """
+        with self._lock:
+            if on_duplicate not in ("return_existing", "error"):
+                raise ValueError(
+                    "on_duplicate must be 'return_existing' or 'error'"
+                )
+            n = len(items)
+            if n == 0:
+                return []
+            if n > MAX_BULK_ENQUEUE:
+                raise ValueError(
+                    f"bulk enqueue size {n} exceeds max of {MAX_BULK_ENQUEUE}"
+                )
+
+            # Optional tags column (other agents may add schema later).
+            cols = _table_columns(self._conn, "jobs")
+            has_tags = "tags" in cols
+
+            # Pre-validate all items before holding the write lock long.
+            prepared: list[tuple[Any, ...]] = []
+            for i, raw in enumerate(items):
+                if not isinstance(raw, Mapping):
+                    raise ValueError(f"items[{i}] must be a mapping")
+                job_type = raw.get("job_type", raw.get("type"))
+                if not job_type or not str(job_type).strip():
+                    raise ValueError(
+                        f"items[{i}]: job_type (or type) must be non-empty"
+                    )
+                job_type = str(job_type)
+
+                payload = raw.get("payload")
+                if payload is None:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    raise ValueError(f"items[{i}]: payload must be a dict")
+
+                max_retries = raw.get("max_retries", 3)
+                try:
+                    max_retries_i = int(max_retries)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: max_retries must be an integer"
+                    ) from e
+                if max_retries_i < 0:
+                    raise ValueError(f"items[{i}]: max_retries must be >= 0")
+
+                timeout_seconds = raw.get("timeout_seconds", 60.0)
+                try:
+                    timeout_f = float(timeout_seconds)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: timeout_seconds must be a number"
+                    ) from e
+                if timeout_f <= 0:
+                    raise ValueError(
+                        f"items[{i}]: timeout_seconds must be > 0"
+                    )
+
+                delay_seconds = raw.get("delay_seconds", 0.0)
+                try:
+                    delay_f = float(delay_seconds)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: delay_seconds must be a number"
+                    ) from e
+                if delay_f < 0:
+                    raise ValueError(
+                        f"items[{i}]: delay_seconds must be >= 0"
+                    )
+
+                priority = raw.get("priority", DEFAULT_PRIORITY)
+                try:
+                    priority_i = int(priority)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: priority must be an integer"
+                    ) from e
+
+                key = raw.get("key")
+                if key is None:
+                    job_key = uuid.uuid4().hex
+                else:
+                    job_key = str(key).strip()
+                    if not job_key:
+                        raise ValueError(
+                            f"items[{i}]: key must be non-empty"
+                        )
+
+                tags_val: Optional[str] = None
+                if has_tags and "tags" in raw and raw["tags"] is not None:
+                    tags = raw["tags"]
+                    if not isinstance(tags, (list, tuple)):
+                        raise ValueError(
+                            f"items[{i}]: tags must be a list of strings"
+                        )
+                    tags_val = json.dumps([str(t) for t in tags])
+
+                prepared.append(
+                    (
+                        job_key,
+                        job_type,
+                        payload,
+                        priority_i,
+                        max_retries_i,
+                        timeout_f,
+                        delay_f,
+                        tags_val,
+                    )
+                )
+
+            results: list[Job] = []
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for (
+                    job_key,
+                    job_type,
+                    payload,
+                    priority_i,
+                    max_retries_i,
+                    timeout_f,
+                    delay_f,
+                    tags_val,
+                ) in prepared:
+                    existing = self._conn.execute(
+                        "SELECT * FROM jobs WHERE job_key = ?",
+                        (job_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        job = _row_to_job(existing)
+                        if on_duplicate == "error":
+                            raise DuplicateJobError(job_key, job.id)
+                        results.append(job)
+                        continue
+
+                    now = _utcnow()
+                    if delay_f > 0:
+                        available = (
+                            datetime.now(timezone.utc).timestamp() + delay_f
+                        )
+                        available_at = datetime.fromtimestamp(
+                            available, tz=timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    else:
+                        available_at = now
+
+                    payload_json = json.dumps(payload)
+
+                    if has_tags:
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO jobs (
+                                job_key, job_type, payload, status, priority,
+                                attempts, max_retries, timeout_seconds,
+                                created_at, updated_at, available_at, tags
+                            ) VALUES (
+                                ?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                job_key,
+                                job_type,
+                                payload_json,
+                                priority_i,
+                                max_retries_i,
+                                timeout_f,
+                                now,
+                                now,
+                                available_at,
+                                tags_val if tags_val is not None else "[]",
+                            ),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO jobs (
+                                job_key, job_type, payload, status, priority,
+                                attempts, max_retries, timeout_seconds,
+                                created_at, updated_at, available_at
+                            ) VALUES (
+                                ?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                job_key,
+                                job_type,
+                                payload_json,
+                                priority_i,
+                                max_retries_i,
+                                timeout_f,
+                                now,
+                                now,
+                                available_at,
+                            ),
+                        )
+                    job_id = cur.lastrowid
+                    assert job_id is not None
+                    row = self._conn.execute(
+                        "SELECT * FROM jobs WHERE id = ?", (job_id,)
+                    ).fetchone()
+                    assert row is not None
+                    results.append(_row_to_job(row))
+
+                self._conn.execute("COMMIT")
+                return results
+            except DuplicateJobError:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
