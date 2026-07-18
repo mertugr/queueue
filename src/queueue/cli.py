@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import logging
 import os
+import platform
+import shutil
+import sqlite3
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +23,62 @@ from queueue.supervisor import Supervisor
 from queueue.worker import Worker
 
 DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
+
+# Columns required for a fully migrated queueue schema.
+_REQUIRED_JOB_COLUMNS = frozenset(
+    {
+        "id",
+        "job_key",
+        "job_type",
+        "payload",
+        "status",
+        "priority",
+        "attempts",
+        "max_retries",
+        "timeout_seconds",
+        "result",
+        "error",
+        "worker_id",
+        "claim_token",
+        "claimed_at",
+        "heartbeat_at",
+        "created_at",
+        "updated_at",
+        "available_at",
+        "tags",
+    }
+)
+
+_EXPECTED_INDEXES = frozenset(
+    {
+        "idx_jobs_key",
+        "idx_jobs_claim",
+        "idx_jobs_status",
+        "idx_jobs_running",
+    }
+)
+
+
+@dataclass
+class _Check:
+    """One doctor check result."""
+
+    level: str  # ok | warn | fail
+    section: str
+    name: str
+    detail: str
+
+
+def _check_ok(section: str, name: str, detail: str) -> _Check:
+    return _Check("ok", section, name, detail)
+
+
+def _check_warn(section: str, name: str, detail: str) -> _Check:
+    return _Check("warn", section, name, detail)
+
+
+def _check_fail(section: str, name: str, detail: str) -> _Check:
+    return _Check("fail", section, name, detail)
 
 
 def _fmt_job(job: Job, verbose: bool = False) -> str:
@@ -330,6 +391,358 @@ def cmd_handlers(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _doctor_install_checks() -> list[_Check]:
+    """Inspect package install, CLI entrypoint, and feature surface."""
+    import queueue
+    from queueue.queue import JobQueue as JQ
+
+    checks: list[_Check] = []
+    section = "install"
+
+    checks.append(
+        _check_ok(section, "version", f"queueue {__version__}")
+    )
+
+    pkg_file = getattr(queueue, "__file__", None)
+    if pkg_file:
+        checks.append(_check_ok(section, "package", str(Path(pkg_file).resolve())))
+    else:
+        checks.append(_check_fail(section, "package", "queueue.__file__ is unset"))
+
+    # Editable / distribution metadata
+    dist_location = None
+    editable = None
+    try:
+        dist = importlib.metadata.distribution("queueue")
+        dist_location = str(dist.locate_file(""))
+        direct = None
+        try:
+            direct = dist.read_text("direct_url.json")
+        except Exception:
+            direct = None
+        if direct:
+            try:
+                meta = json.loads(direct)
+                if meta.get("dir_info", {}).get("editable"):
+                    editable = meta.get("url", "")
+                    if editable.startswith("file://"):
+                        editable = editable[len("file://") :]
+            except json.JSONDecodeError:
+                pass
+        if editable:
+            checks.append(_check_ok(section, "editable", editable))
+        else:
+            checks.append(
+                _check_ok(
+                    section,
+                    "distribution",
+                    dist_location or "installed (non-editable)",
+                )
+            )
+    except importlib.metadata.PackageNotFoundError:
+        checks.append(
+            _check_warn(
+                section,
+                "distribution",
+                "package metadata not found (running from source / PYTHONPATH?)",
+            )
+        )
+
+    py = f"{platform.python_version()} ({sys.executable})"
+    checks.append(_check_ok(section, "python", py))
+
+    # CLI entrypoint on PATH
+    entry = shutil.which("queueue")
+    if entry:
+        checks.append(_check_ok(section, "entrypoint", entry))
+    else:
+        checks.append(
+            _check_warn(
+                section,
+                "entrypoint",
+                "queueue not on PATH (use python -m queueue.cli or reinstall)",
+            )
+        )
+
+    # Feature surface — catch stale installs (e.g. old worktree editable)
+    features: list[str] = []
+    missing: list[str] = []
+    for name in ("enqueue_bulk", "enqueue", "stats", "purge", "claim"):
+        if hasattr(JQ, name):
+            features.append(name)
+        else:
+            missing.append(name)
+    # tags is a dataclass field (not a class attribute), so check fields/annotations.
+    job_fields = getattr(Job, "__dataclass_fields__", {}) or {}
+    job_ann = getattr(Job, "__annotations__", {}) or {}
+    if "tags" in job_fields or "tags" in job_ann:
+        features.append("tags")
+    else:
+        missing.append("tags")
+    if missing:
+        checks.append(
+            _check_fail(
+                section,
+                "features",
+                f"missing {', '.join(missing)}; have {', '.join(features) or '(none)'}",
+            )
+        )
+    else:
+        checks.append(
+            _check_ok(section, "features", ", ".join(features))
+        )
+
+    # Built-in handlers
+    import queueue.handlers  # noqa: F401
+
+    names = list_handlers()
+    expected = {"echo", "sleep", "fail"}
+    have = set(names)
+    if expected <= have:
+        checks.append(
+            _check_ok(section, "handlers", ", ".join(sorted(have)))
+        )
+    else:
+        checks.append(
+            _check_fail(
+                section,
+                "handlers",
+                f"missing builtins {sorted(expected - have)}; have {sorted(have)}",
+            )
+        )
+
+    # Stale worktree warning
+    if pkg_file and ".grok/worktrees" in str(pkg_file):
+        checks.append(
+            _check_warn(
+                section,
+                "stale_path",
+                "package loaded from a Grok worktree — reinstall from your main checkout",
+            )
+        )
+
+    return checks
+
+
+def _doctor_db_checks(db_path: str) -> list[_Check]:
+    """Inspect database file, pragmas, schema, and job counts."""
+    section = "database"
+    checks: list[_Check] = []
+    path = Path(db_path)
+    checks.append(_check_ok(section, "path", str(path.resolve())))
+
+    if not path.exists():
+        # Opening JobQueue creates an empty DB — report as warn, then try open.
+        checks.append(
+            _check_warn(
+                section,
+                "exists",
+                "file does not exist yet (will be created on first open)",
+            )
+        )
+    else:
+        try:
+            size = path.stat().st_size
+            checks.append(
+                _check_ok(section, "size", f"{size:,} bytes")
+            )
+        except OSError as e:
+            checks.append(_check_fail(section, "size", str(e)))
+
+        if not os.access(path, os.R_OK):
+            checks.append(_check_fail(section, "readable", "not readable"))
+            return checks
+        checks.append(_check_ok(section, "readable", "yes"))
+
+        if not os.access(path, os.W_OK):
+            checks.append(_check_warn(section, "writable", "not writable"))
+        else:
+            checks.append(_check_ok(section, "writable", "yes"))
+
+    # Open via JobQueue so migrations run, then inspect with a direct connection.
+    try:
+        with JobQueue(path) as q:
+            stats = q.stats()
+            # touch connection to ensure schema init
+            _ = q.count()
+    except Exception as e:
+        checks.append(_check_fail(section, "open", f"{type(e).__name__}: {e}"))
+        return checks
+
+    checks.append(_check_ok(section, "open", "JobQueue opened and migrated"))
+
+    try:
+        conn = sqlite3.connect(str(path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if str(journal).lower() == "wal":
+                checks.append(_check_ok(section, "journal_mode", str(journal)))
+            else:
+                checks.append(
+                    _check_warn(
+                        section,
+                        "journal_mode",
+                        f"{journal} (expected wal for concurrent workers)",
+                    )
+                )
+
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity == "ok":
+                checks.append(_check_ok(section, "integrity", "ok"))
+            else:
+                checks.append(
+                    _check_fail(section, "integrity", str(integrity)[:200])
+                )
+
+            # Schema columns
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            missing_cols = sorted(_REQUIRED_JOB_COLUMNS - cols)
+            if missing_cols:
+                checks.append(
+                    _check_fail(
+                        section,
+                        "schema",
+                        f"missing columns: {', '.join(missing_cols)}",
+                    )
+                )
+            else:
+                checks.append(
+                    _check_ok(
+                        section,
+                        "schema",
+                        f"{len(cols)} columns (tags, claim_token, priority present)",
+                    )
+                )
+
+            idx_rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='jobs'"
+            ).fetchall()
+            indexes = {r["name"] for r in idx_rows if r["name"]}
+            missing_idx = sorted(_EXPECTED_INDEXES - indexes)
+            if missing_idx:
+                checks.append(
+                    _check_warn(
+                        section,
+                        "indexes",
+                        f"missing: {', '.join(missing_idx)}",
+                    )
+                )
+            else:
+                checks.append(
+                    _check_ok(
+                        section,
+                        "indexes",
+                        ", ".join(sorted(_EXPECTED_INDEXES)),
+                    )
+                )
+
+            # Running jobs / possible stale claims
+            running = int(stats.get("running", 0) or 0)
+            if running:
+                stale_hint = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM jobs
+                    WHERE status = 'running'
+                      AND (
+                        heartbeat_at IS NULL
+                        OR heartbeat_at < datetime('now', '-5 minutes')
+                      )
+                    """
+                ).fetchone()["c"]
+                if stale_hint:
+                    checks.append(
+                        _check_warn(
+                            section,
+                            "running",
+                            f"{running} running; {stale_hint} look stale "
+                            f"(>5m without heartbeat)",
+                        )
+                    )
+                else:
+                    checks.append(
+                        _check_ok(
+                            section,
+                            "running",
+                            f"{running} job(s) currently claimed",
+                        )
+                    )
+            else:
+                checks.append(_check_ok(section, "running", "0"))
+
+            # Job counts summary
+            parts = [
+                f"{k}={stats.get(k, 0)}"
+                for k in (
+                    "pending",
+                    "running",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "total",
+                )
+            ]
+            checks.append(_check_ok(section, "stats", " ".join(parts)))
+
+            sqlite_ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
+            checks.append(_check_ok(section, "sqlite", str(sqlite_ver)))
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        checks.append(_check_fail(section, "sqlite", str(e)))
+
+    return checks
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Check install health and database readiness."""
+    checks = _doctor_install_checks() + _doctor_db_checks(args.db)
+
+    if args.json:
+        payload = {
+            "version": __version__,
+            "db": str(Path(args.db).resolve()),
+            "checks": [
+                {
+                    "level": c.level,
+                    "section": c.section,
+                    "name": c.name,
+                    "detail": c.detail,
+                }
+                for c in checks
+            ],
+            "summary": {
+                "ok": sum(1 for c in checks if c.level == "ok"),
+                "warn": sum(1 for c in checks if c.level == "warn"),
+                "fail": sum(1 for c in checks if c.level == "fail"),
+            },
+        }
+        print(json.dumps(payload, indent=2 if args.pretty else None))
+    else:
+        print(f"queueue doctor  v{__version__}")
+        print(f"db={Path(args.db).resolve()}")
+        print()
+        current_section = None
+        for c in checks:
+            if c.section != current_section:
+                current_section = c.section
+                print(f"[{current_section}]")
+            mark = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}[c.level]
+            print(f"  {mark}  {c.name:<14} {c.detail}")
+        print()
+        n_ok = sum(1 for c in checks if c.level == "ok")
+        n_warn = sum(1 for c in checks if c.level == "warn")
+        n_fail = sum(1 for c in checks if c.level == "fail")
+        print(f"summary: {n_ok} ok, {n_warn} warn, {n_fail} fail")
+
+    if any(c.level == "fail" for c in checks):
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="queueue",
@@ -585,6 +998,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_handlers = sub.add_parser("handlers", help="list registered job handlers")
     p_handlers.set_defaults(func=cmd_handlers)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="check install health and database status",
+    )
+    p_doctor.add_argument(
+        "--json",
+        action="store_true",
+        help="emit results as JSON",
+    )
+    p_doctor.add_argument(
+        "--pretty",
+        action="store_true",
+        help="pretty-print JSON (with --json)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     return parser
 
