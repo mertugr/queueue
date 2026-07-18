@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import importlib
 import logging
 import signal
@@ -14,7 +13,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Union
 
-from queueue.handlers import get_handler
+from queueue.execution import (
+    HandlerProcessError,
+    JobTimeoutError,
+    run_handler_in_process,
+    terminate_process_tree,
+)
 from queueue.models import Job
 from queueue.queue import JobQueue
 
@@ -24,9 +28,8 @@ logger = logging.getLogger(__name__)
 # Default lease: if no heartbeat for this long, another worker may reclaim.
 DEFAULT_STALE_AFTER_SECONDS = 30.0
 
-
-class JobTimeoutError(TimeoutError):
-    """Raised when a job exceeds its timeout_seconds."""
+# Re-export for callers: from queueue.worker import JobTimeoutError
+__all__ = ["Worker", "JobTimeoutError", "load_handler_modules", "DEFAULT_STALE_AFTER_SECONDS"]
 
 
 def load_handler_modules(modules: Sequence[str]) -> None:
@@ -43,22 +46,19 @@ class Worker:
     """
     Polls the queue, claims jobs, runs registered handlers with per-job timeout.
 
+    Handlers run in an **isolated child process**. On timeout the child process
+    group is SIGTERM'd then SIGKILL'd and fully reaped (no abandoned threads or
+    orphan processes). After a confirmed kill, normal retry policy may apply.
+
     Crash recovery:
     - While processing, the worker heartbeats the claim lease.
     - Stale-lease recovery runs on a throttled interval (not every poll).
     - Completing requires the active *claim_token*, so a dead worker cannot
       finish a job after it has been reassigned (no double completion).
 
-    Timeouts:
-    - A timed-out job is finalized with ``requeue=False`` (status ``failed``)
-      so another worker cannot start a second execution while the original
-      handler thread may still be running.
-    - The worker replaces its executor after a timeout so later jobs are not
-      blocked forever behind a hung handler thread.
-
     Handler loading:
     - Pass *handler_modules* (import paths) so custom ``@register`` handlers
-      exist in this process (required for ``supervise`` / CLI workers).
+      exist in the handler child (and for registry checks in this process).
     """
 
     def __init__(
@@ -80,7 +80,6 @@ class Worker:
         self.poll_interval = poll_interval
         self.stale_after_seconds = stale_after_seconds
         self.recover_stale = recover_stale
-        # Throttle crash recovery: default half the lease window (min 0.5s).
         self.stale_check_interval = (
             stale_check_interval
             if stale_check_interval is not None
@@ -102,22 +101,8 @@ class Worker:
         self._shutdown = False
         self._current_job: Optional[Job] = None
         self._last_stale_check = 0.0
-        self._executor = self._new_executor()
-
-    def _new_executor(self) -> concurrent.futures.ThreadPoolExecutor:
-        return concurrent.futures.ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix=f"queueue-{self.worker_id[:8]}",
-        )
-
-    def _replace_executor(self) -> None:
-        """Abandon the current pool (e.g. after timeout) so new work can proceed."""
-        old = self._executor
-        self._executor = self._new_executor()
-        try:
-            old.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            logger.exception("failed to shut down abandoned executor")
+        # Active handler child (if any) for close()/kill.
+        self._handler_proc = None  # type: ignore[assignment]
 
     @staticmethod
     def _default_worker_id() -> str:
@@ -174,9 +159,6 @@ class Worker:
         """
         Run until shutdown, *max_jobs* processed, or (optionally) empty queue.
 
-        If *stop_when_empty* is True, exit when a claim finds no available job
-        (useful for batch drains and tests). Otherwise idle-polls forever.
-
         Returns number of jobs processed.
         """
         processed = 0
@@ -197,7 +179,6 @@ class Worker:
         return processed
 
     def _interruptible_sleep(self, seconds: float) -> None:
-        """Sleep in short slices so shutdown is responsive."""
         end = time.monotonic() + seconds
         while not self._shutdown and time.monotonic() < end:
             time.sleep(min(0.1, max(0.0, end - time.monotonic())))
@@ -233,31 +214,24 @@ class Worker:
         hb_thread.start()
         try:
             try:
-                result = self._execute_with_timeout(job)
+                result = self._execute_in_process(job)
             except JobTimeoutError as e:
-                # Stop heartbeats before finalizing; do not requeue while the
-                # original handler thread may still be running (prevents double
-                # execution). Replace executor so this worker can continue.
                 self._stop_heartbeat(stop_hb, hb_thread)
-                self._replace_executor()
                 exc = e
                 error_text = f"{type(e).__name__}: {e}"
                 logger.warning(
-                    "job %s timed out — marking failed without requeue "
-                    "(handler may still be running on abandoned thread)",
+                    "job %s timed out — handler process killed; applying fail/retry policy",
                     job.id,
                 )
+                # Process is dead: safe to allow normal retry policy.
                 updated = self._queue.fail(
                     job.id,
                     self.worker_id,
                     error=error_text,
                     claim_token=job.claim_token,
-                    requeue=False,
                 )
                 if updated is None:
-                    logger.error(
-                        "fail after timeout lost claim for job %s", job.id
-                    )
+                    logger.error("fail after timeout lost claim for job %s", job.id)
                 else:
                     logger.info("job %s now status=%s", job.id, updated.status.value)
                 return
@@ -266,6 +240,8 @@ class Worker:
                 exc = e
                 error_text = f"{type(e).__name__}: {e}"
                 tb = traceback.format_exc()
+                if isinstance(e, HandlerProcessError) and e.tb:
+                    tb = e.tb
                 logger.warning("job %s failed: %s\n%s", job.id, error_text, tb)
                 updated = self._queue.fail(
                     job.id,
@@ -282,7 +258,6 @@ class Worker:
                     logger.info("job %s now status=%s", job.id, updated.status.value)
                 return
 
-            # Success path: stop heartbeat before complete (single-thread DB use).
             self._stop_heartbeat(stop_hb, hb_thread)
             updated = self._queue.complete(
                 job.id,
@@ -301,12 +276,16 @@ class Worker:
         finally:
             if not stop_hb.is_set():
                 self._stop_heartbeat(stop_hb, hb_thread)
+            # Ensure no handler child remains.
+            if self._handler_proc is not None:
+                if self._handler_proc.is_alive():
+                    terminate_process_tree(self._handler_proc)
+                self._handler_proc = None
             if self.on_job_end:
                 final = self._queue.get(job.id) or job
                 self.on_job_end(final, exc)
 
     def _heartbeat_loop(self, job: Job, stop: threading.Event) -> None:
-        """Keep the lease alive while the job runs; exit if ownership is lost."""
         assert job.claim_token is not None
         while not stop.wait(self.heartbeat_interval):
             try:
@@ -325,22 +304,34 @@ class Worker:
                 )
                 return
 
-    def _execute_with_timeout(self, job: Job) -> Any:
-        handler = get_handler(job.job_type)
-        if handler is None:
+    def _execute_in_process(self, job: Job) -> Any:
+        """Run handler in a child process; kill process tree on timeout."""
+        import queueue.handlers  # noqa: F401
+        from queueue.handlers import get_handler
+
+        if get_handler(job.job_type) is None and not self.handler_modules:
             raise KeyError(f"no handler registered for job_type={job.job_type!r}")
 
-        future = self._executor.submit(handler, job.payload)
+        holder: list = []
         try:
-            return future.result(timeout=job.timeout_seconds)
-        except concurrent.futures.TimeoutError as e:
-            future.cancel()
-            raise JobTimeoutError(
-                f"job {job.id} timed out after {job.timeout_seconds}s"
-            ) from e
+            return run_handler_in_process(
+                job.job_type,
+                job.payload,
+                timeout_seconds=job.timeout_seconds,
+                handler_modules=self.handler_modules,
+                proc_holder=holder,
+            )
+        finally:
+            self._handler_proc = holder[0] if holder else None
+            # Clear reference after run_handler_in_process returns (proc reaped).
+            if self._handler_proc is not None and not self._handler_proc.is_alive():
+                self._handler_proc = None
 
     def close(self) -> None:
-        """Release resources. Call after run() returns."""
+        """Release resources. Kill any in-flight handler child."""
+        if self._handler_proc is not None and self._handler_proc.is_alive():
+            terminate_process_tree(self._handler_proc)
+            self._handler_proc = None
         if self._current_job is not None:
             try:
                 token = self._current_job.claim_token
@@ -353,7 +344,6 @@ class Worker:
             except Exception:
                 logger.exception("failed to release job on close")
             self._current_job = None
-        self._executor.shutdown(wait=False, cancel_futures=True)
         self._queue.close()
 
     def __enter__(self) -> "Worker":

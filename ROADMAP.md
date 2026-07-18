@@ -6,7 +6,7 @@ Ideas and planned work for **queueue**. Ordering is approximate priority.
 
 - [x] **Supervisor process pool** — spawn N workers, restart crashes, clean shutdown (`queueue supervise`).
 
-- [ ] **Process-isolated job execution** — run handlers in a subprocess so hard timeouts can kill the worker thread/process cleanly (today, timed-out threads may linger until exit).
+- [x] **Process-isolated job execution** — handlers run in a spawn child; timeout SIGTERM/SIGKILL + reap (no orphans).
 - [ ] **Exponential backoff on retry** — optional `backoff_base` / `backoff_max` per job or queue defaults.
 - [x] **Job priorities** — integer priority column; claim order by priority DESC then id ASC.
 - [ ] **Scheduled / delayed job dashboard** — richer `list` filters (`available_at`, type, time range).

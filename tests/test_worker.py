@@ -97,75 +97,80 @@ def test_graceful_shutdown_releases_unstarted_claim(db_path):
         assert j.worker_id is None
 
 
-def test_graceful_shutdown_finishes_in_flight_job(db_path):
+def test_graceful_shutdown_finishes_in_flight_job(db_path, tmp_path):
     """Shutdown during processing: in-flight job should complete, not be lost."""
-    started = threading.Event()
-
-    @register("slow_signal")
-    def slow_signal(payload):
-        started.set()
-        time.sleep(0.3)
-        return "done"
-
+    marker = tmp_path / "started"
     with JobQueue(db_path) as q:
-        job = q.enqueue("slow_signal", {}, timeout_seconds=5)
+        job = q.enqueue(
+            "slow_signal",
+            {"seconds": 0.35, "started_marker": str(marker)},
+            timeout_seconds=10,
+        )
 
     results = []
 
     def run_worker():
-        with Worker(db_path, poll_interval=0.05) as w:
+        with Worker(
+            db_path,
+            poll_interval=0.05,
+            handler_modules=["tests.fixtures.process_handlers"],
+        ) as w:
             def on_start(j):
-                # Request shutdown once job starts
                 w.request_shutdown()
 
             w.on_job_start = on_start
             results.append(w.run(max_jobs=10))
 
-    t = threading.Thread(target=run_worker)
-    t.start()
-    assert started.wait(timeout=5)
-    t.join(timeout=10)
-    assert not t.is_alive()
+    thr = threading.Thread(target=run_worker)
+    thr.start()
+    # Wait for child handler to touch marker
+    deadline = time.time() + 10
+    while time.time() < deadline and not marker.exists():
+        time.sleep(0.05)
+    assert marker.exists(), "handler never started"
+    thr.join(timeout=15)
+    assert not thr.is_alive()
 
     with JobQueue(db_path) as q:
         done = q.get(job.id)
         assert done is not None
         assert done.status == JobStatus.SUCCEEDED
         assert done.result == "done"
-        # No second run — still succeeded once
         assert done.attempts == 1
 
 
-def test_two_workers_do_not_double_run(db_path):
+def test_two_workers_do_not_double_run(db_path, tmp_path):
     """Two concurrent workers: each job runs exactly once."""
-    run_count = {"n": 0}
-    lock = threading.Lock()
-
-    @register("count_once")
-    def count_once(payload):
-        with lock:
-            run_count["n"] += 1
-        time.sleep(0.05)
-        return "ok"
-
+    counter = tmp_path / "counter.txt"
+    counter.write_text("")
     n_jobs = 10
+    mods = ["tests.fixtures.process_handlers"]
     with JobQueue(db_path) as q:
         for i in range(n_jobs):
-            q.enqueue("count_once", {"i": i}, max_retries=0)
+            q.enqueue(
+                "count_once",
+                {"i": i, "counter_path": str(counter), "sleep": 0.02},
+                max_retries=0,
+            )
 
     def work(wid: str):
-        with Worker(db_path, worker_id=wid, poll_interval=0.02) as w:
-            # Drain until empty so workers do not hang waiting for max_jobs
+        with Worker(
+            db_path,
+            worker_id=wid,
+            poll_interval=0.02,
+            handler_modules=mods,
+        ) as w:
             w.run(max_jobs=n_jobs, stop_when_empty=True)
 
     t1 = threading.Thread(target=work, args=("w1",))
     t2 = threading.Thread(target=work, args=("w2",))
     t1.start()
     t2.start()
-    t1.join(timeout=30)
-    t2.join(timeout=30)
+    t1.join(timeout=60)
+    t2.join(timeout=60)
 
-    assert run_count["n"] == n_jobs
+    lines = [ln for ln in counter.read_text().splitlines() if ln.strip()]
+    assert len(lines) == n_jobs
 
     with JobQueue(db_path) as q:
         assert q.count(JobStatus.SUCCEEDED) == n_jobs

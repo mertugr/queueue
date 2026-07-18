@@ -15,25 +15,35 @@ from queueue.supervisor import Supervisor
 from queueue.worker import Worker, load_handler_modules
 
 
-def test_timeout_does_not_requeue_job(db_path):
-    """Timed-out jobs fail without requeue so a second worker cannot double-run."""
-    started = threading.Event()
-    still_running = threading.Event()
+def test_timeout_kills_handler_no_orphan(db_path):
+    """Timed-out handler process is killed; no orphan PID remains."""
+    import os
+    from queueue.execution import assert_process_dead, pid_alive, run_handler_in_process
+    from queueue.execution import JobTimeoutError as JTE
 
-    @register("slow_block")
-    def slow_block(payload):
-        started.set()
-        time.sleep(2.0)  # longer than timeout
-        still_running.set()
-        return "late"
+    # Direct execution API: hang then timeout
+    # Use built-in sleep with long duration
+    try:
+        run_handler_in_process(
+            "sleep",
+            {"seconds": 30},
+            timeout_seconds=0.2,
+            term_grace_seconds=0.3,
+        )
+        pytest.fail("expected JobTimeoutError")
+    except JTE as e:
+        assert e.pid is not None
+        assert_process_dead(e.pid, label="handler-child")
+        assert not pid_alive(e.pid)
 
+    # Via worker: max_retries=0 → failed; process must be gone
     with JobQueue(db_path) as q:
         job = q.enqueue(
-            "slow_block",
-            {},
+            "sleep",
+            {"seconds": 30},
             key="to1",
-            max_retries=5,
-            timeout_seconds=0.15,
+            max_retries=0,
+            timeout_seconds=0.2,
         )
 
     with Worker(
@@ -44,25 +54,17 @@ def test_timeout_does_not_requeue_job(db_path):
     ) as w:
         assert w.run_once() is True
 
-    assert started.wait(timeout=2)
     with JobQueue(db_path) as q:
         done = q.get(job.id)
         assert done is not None
         assert done.status == JobStatus.FAILED
         assert "timed out" in (done.error or "").lower()
-        # Must not be pending (would allow double execution)
-        assert q.count(JobStatus.PENDING) == 0
 
 
 def test_timeout_worker_can_process_next_job(db_path):
-    """After a timeout, worker replaces executor and can still process new jobs."""
-    @register("block_long")
-    def block_long(payload):
-        time.sleep(3.0)
-        return "late"
-
+    """After a timeout kill, worker can still process new jobs."""
     with JobQueue(db_path) as q:
-        q.enqueue("block_long", {}, key="hang", max_retries=0, timeout_seconds=0.1)
+        q.enqueue("sleep", {"seconds": 30}, key="hang", max_retries=0, timeout_seconds=0.15)
         q.enqueue("echo", {"message": "next"}, key="next", max_retries=0)
 
     with Worker(db_path, poll_interval=0.02, recover_stale=False) as w:
