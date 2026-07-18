@@ -3,7 +3,8 @@
 from queueue.models import DuplicateJobError, Job, JobStatus
 from queueue.queue import JobQueue
 from queueue.supervisor import Supervisor
-from queueue.worker import Worker
+from queueue.handlers import register
+from queueue.worker import JobTimeoutError, Worker
 
 __all__ = [
     "DuplicateJobError",
@@ -12,5 +13,7 @@ __all__ = [
     "JobQueue",
     "Worker",
     "Supervisor",
+    "JobTimeoutError",
+    "register",
 ]
 __version__ = "0.1.0"

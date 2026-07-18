@@ -11,7 +11,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import List, Optional, Sequence, Union
 
 from queueue.queue import JobQueue
 
@@ -25,6 +25,7 @@ def _worker_entry(
     poll_interval: float,
     stale_after_seconds: float,
     recover_stale: bool,
+    handler_modules: list,
 ) -> None:
     """
     Entrypoint for a supervised worker child process.
@@ -49,6 +50,7 @@ def _worker_entry(
         poll_interval=poll_interval,
         stale_after_seconds=stale_after_seconds,
         recover_stale=recover_stale,
+        handler_modules=handler_modules,
     ) as worker:
         # Graceful stop on SIGTERM from supervisor.
         signal.signal(signal.SIGTERM, worker.request_shutdown)
@@ -64,6 +66,7 @@ class WorkerSlot:
     process: Optional[mp.Process] = None
     restarts: int = 0
     pid: Optional[int] = None
+    abandoned: bool = False  # True after max_restarts exhausted
 
 
 class Supervisor:
@@ -84,13 +87,14 @@ class Supervisor:
         *,
         num_workers: int = 2,
         poll_interval: float = 0.5,
-        stale_after_seconds: float = 300.0,
+        stale_after_seconds: float = 30.0,
         recover_stale: bool = True,
         restart_delay: float = 0.5,
         max_restarts: Optional[int] = None,
         shutdown_timeout: float = 30.0,
         monitor_interval: float = 0.5,
         worker_id_prefix: Optional[str] = None,
+        handler_modules: Optional[Sequence[str]] = None,
         ctx: Optional[mp.context.BaseContext] = None,
     ):
         if num_workers < 1:
@@ -114,6 +118,7 @@ class Supervisor:
         self.shutdown_timeout = shutdown_timeout
         self.monitor_interval = monitor_interval
         self.worker_id_prefix = worker_id_prefix or self._default_prefix()
+        self.handler_modules = list(handler_modules or [])
         # Prefer spawn for isolation (default on macOS; explicit everywhere).
         self._ctx = ctx or mp.get_context("spawn")
 
@@ -168,6 +173,7 @@ class Supervisor:
                 self.poll_interval,
                 self.stale_after_seconds,
                 self.recover_stale,
+                self.handler_modules,
             ),
             daemon=False,  # non-daemon so we can join cleanly; we kill on timeout
         )
@@ -236,6 +242,7 @@ class Supervisor:
             return
 
         if self.max_restarts is not None and slot.restarts >= self.max_restarts:
+            slot.abandoned = True
             logger.error(
                 "slot=%s worker_id=%s exceeded max_restarts=%s; not restarting",
                 slot.index,
@@ -260,9 +267,10 @@ class Supervisor:
         for slot in self._slots:
             proc = slot.process
             if proc is None:
-                if not self._shutdown:
-                    # Slot empty (e.g. failed spawn path) — try to fill.
-                    if self.max_restarts is None or slot.restarts <= (self.max_restarts or 0):
+                if not self._shutdown and not slot.abandoned:
+                    # Slot empty — fill only if restart budget remains.
+                    # Use strict < so exhausting max_restarts cannot respawn forever.
+                    if self.max_restarts is None or slot.restarts < self.max_restarts:
                         self._spawn_slot(slot)
                 continue
             if not proc.is_alive():
@@ -373,7 +381,8 @@ class Supervisor:
                 # If every slot is dead and we cannot restart, exit.
                 if self.alive_count() == 0 and not self._shutdown:
                     restartable = any(
-                        self.max_restarts is None or s.restarts < self.max_restarts
+                        (not s.abandoned)
+                        and (self.max_restarts is None or s.restarts < self.max_restarts)
                         for s in self._slots
                     )
                     if not restartable:
