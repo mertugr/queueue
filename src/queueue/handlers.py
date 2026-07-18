@@ -10,11 +10,24 @@ Handler = Callable[[dict[str, Any]], Any]
 
 _REGISTRY: Dict[str, Handler] = {}
 
+# Cap for built-in sleep handler (DoS mitigation).
+MAX_SLEEP_SECONDS = 60.0
 
-def register(job_type: str, handler: Handler | None = None):
-    """Register a handler. Can be used as a decorator or function call."""
+
+def register(job_type: str, handler: Handler | None = None, *, replace: bool = False):
+    """
+    Register a handler. Can be used as a decorator or function call.
+
+    By default refuses to overwrite an existing registration (set
+    ``replace=True`` to allow).
+    """
 
     def decorator(fn: Handler) -> Handler:
+        if job_type in _REGISTRY and not replace and _REGISTRY[job_type] is not fn:
+            raise ValueError(
+                f"handler already registered for job_type={job_type!r}; "
+                f"pass replace=True to overwrite"
+            )
         _REGISTRY[job_type] = fn
         return fn
 
@@ -48,8 +61,11 @@ def handle_echo(payload: dict[str, Any]) -> Any:
 
 @register("sleep")
 def handle_sleep(payload: dict[str, Any]) -> str:
-    """Sleep for ``seconds`` then return 'slept'."""
+    """Sleep for ``seconds`` (capped) then return 'slept'."""
     seconds = float(payload.get("seconds", 1.0))
+    if seconds < 0:
+        raise ValueError("seconds must be >= 0")
+    seconds = min(seconds, MAX_SLEEP_SECONDS)
     time.sleep(seconds)
     return f"slept {seconds}s"
 
@@ -62,14 +78,10 @@ def handle_fail(payload: dict[str, Any]) -> Any:
 
 
 def _register_builtins() -> None:
-    # Re-bind after clear: decorator already registered at import time,
-    # so only needed if clear wiped them.
-    if "echo" not in _REGISTRY:
-        register("echo", handle_echo)
-    if "sleep" not in _REGISTRY:
-        register("sleep", handle_sleep)
-    if "fail" not in _REGISTRY:
-        register("fail", handle_fail)
+    # Re-bind after clear with replace so re-registration is allowed.
+    register("echo", handle_echo, replace=True)
+    register("sleep", handle_sleep, replace=True)
+    register("fail", handle_fail, replace=True)
 
 
 _register_builtins()

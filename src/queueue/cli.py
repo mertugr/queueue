@@ -224,6 +224,7 @@ def cmd_work(args: argparse.Namespace) -> int:
         poll_interval=args.poll_interval,
         stale_after_seconds=args.stale_after,
         recover_stale=not args.no_recover,
+        handler_modules=args.handlers_module or [],
     ) as worker:
         worker.install_signal_handlers()
         processed = worker.run(max_jobs=args.max_jobs)
@@ -250,6 +251,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         shutdown_timeout=args.shutdown_timeout,
         monitor_interval=args.monitor_interval,
         worker_id_prefix=args.worker_id_prefix,
+        handler_modules=args.handlers_module or [],
     )
     print(
         f"supervising {args.workers} worker(s) on {args.db} "
@@ -419,6 +421,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not requeue stale running jobs",
     )
+    p_work.add_argument(
+        "--handlers-module",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="Python import path to load for @register handlers (repeatable)",
+    )
     p_work.add_argument("--verbose", "-v", action="store_true")
     p_work.set_defaults(func=cmd_work)
 
@@ -443,8 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_supervise.add_argument(
         "--stale-after",
         type=float,
-        default=300.0,
-        help="requeue running jobs older than this many seconds (default: 300)",
+        default=30.0,
+        help="worker lease expiry for stale reclaim (default: 30)",
     )
     p_supervise.add_argument(
         "--no-recover",
@@ -479,6 +488,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--worker-id-prefix",
         default=None,
         help="prefix for stable worker ids (default: auto)",
+    )
+    p_supervise.add_argument(
+        "--handlers-module",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="Python import path to load in each worker for @register handlers (repeatable)",
     )
     p_supervise.add_argument("--verbose", "-v", action="store_true")
     p_supervise.set_defaults(func=cmd_supervise)

@@ -37,7 +37,7 @@ pending ──cancel──► cancelled
 
 - **Never lose a job on graceful shutdown** — unprocessed claims are released to `pending`; in-flight jobs are allowed to finish.
 - **Never run twice under normal operation** — claim is exclusive; complete/fail require matching `worker_id`.
-- **Crash safety** — workers heartbeat while processing; expired leases requeue to `pending` with claim-token fencing so a dead worker cannot double-complete (`--stale-after`, default 30s).
+- **Crash safety** — workers heartbeat while processing; expired leases requeue to `pending` with claim-token fencing so a dead worker cannot double-complete (`--stale-after`, default 30s for both `work` and `supervise`).
 - **Supervised pools** — `queueue supervise -n N` restarts dead workers and requeues their in-flight jobs immediately; shutdown SIGTERMs the pool then SIGKILLs stragglers (no orphans).
 
 ## Install
@@ -156,6 +156,14 @@ queueue [--db PATH] supervise [-n N] [--poll-interval SEC] [--stale-after SEC]
                               [--worker-id-prefix PREFIX] [--no-recover] [-v]
 queueue [--db PATH] handlers
 ```
+
+## Trust model
+
+- **Enqueuers are trusted like worker code.** Anyone who can write to the queue DB can invoke any registered handler with an arbitrary payload under the worker OS user.
+- **Handlers run in-process** (or in supervised child processes) with full process privileges — there is no sandbox.
+- **DB file access = full admin** (read payloads/results, forge state).
+- Timeouts mark a job **failed without requeue** so a second worker does not start while a hung handler thread may still be running; use a new key or purge+resubmit to retry.
+- Load custom handlers in workers via ``--handlers-module mypkg.jobs`` (required for ``work`` / ``supervise``; parent-process ``@register`` is not inherited by spawn children).
 
 ## Design notes
 

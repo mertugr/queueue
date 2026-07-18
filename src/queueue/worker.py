@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import importlib
 import logging
 import signal
 import socket
@@ -11,7 +12,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 from queueue.handlers import get_handler
 from queueue.models import Job
@@ -28,25 +29,36 @@ class JobTimeoutError(TimeoutError):
     """Raised when a job exceeds its timeout_seconds."""
 
 
+def load_handler_modules(modules: Sequence[str]) -> None:
+    """Import modules so their ``@register`` handlers are loaded in this process."""
+    for name in modules:
+        name = (name or "").strip()
+        if not name:
+            continue
+        importlib.import_module(name)
+        logger.info("loaded handler module %s", name)
+
+
 class Worker:
     """
     Polls the queue, claims jobs, runs registered handlers with per-job timeout.
 
     Crash recovery:
     - While processing, the worker heartbeats the claim lease.
-    - Other workers call ``requeue_stale`` before claiming; expired leases
-      return jobs to ``pending`` with a *new* claim token on the next claim.
+    - Stale-lease recovery runs on a throttled interval (not every poll).
     - Completing requires the active *claim_token*, so a dead worker cannot
       finish a job after it has been reassigned (no double completion).
 
-    Note: if a worker dies mid-handler, the handler may run again on the
-    recovering worker (at-least-once execution of the handler body). The
-    queue guarantees at-most-once *finalization* (one success/failure record).
-    Make side-effecting handlers idempotent when possible.
+    Timeouts:
+    - A timed-out job is finalized with ``requeue=False`` (status ``failed``)
+      so another worker cannot start a second execution while the original
+      handler thread may still be running.
+    - The worker replaces its executor after a timeout so later jobs are not
+      blocked forever behind a hung handler thread.
 
-    Graceful shutdown (SIGINT/SIGTERM):
-    - Stops claiming new jobs.
-    - Finishes in-flight work or releases unstarted claims.
+    Handler loading:
+    - Pass *handler_modules* (import paths) so custom ``@register`` handlers
+      exist in this process (required for ``supervise`` / CLI workers).
     """
 
     def __init__(
@@ -57,7 +69,9 @@ class Worker:
         poll_interval: float = 0.5,
         stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
         recover_stale: bool = True,
+        stale_check_interval: Optional[float] = None,
         heartbeat_interval: Optional[float] = None,
+        handler_modules: Optional[Sequence[str]] = None,
         on_job_start: Optional[Callable[[Job], None]] = None,
         on_job_end: Optional[Callable[[Job, Optional[Exception]], None]] = None,
     ):
@@ -66,21 +80,44 @@ class Worker:
         self.poll_interval = poll_interval
         self.stale_after_seconds = stale_after_seconds
         self.recover_stale = recover_stale
-        # Heartbeat several times per lease window.
+        # Throttle crash recovery: default half the lease window (min 0.5s).
+        self.stale_check_interval = (
+            stale_check_interval
+            if stale_check_interval is not None
+            else max(0.5, stale_after_seconds / 2.0)
+        )
         self.heartbeat_interval = (
             heartbeat_interval
             if heartbeat_interval is not None
             else max(0.05, stale_after_seconds / 3.0)
         )
+        self.handler_modules = list(handler_modules or [])
         self.on_job_start = on_job_start
         self.on_job_end = on_job_end
+
+        if self.handler_modules:
+            load_handler_modules(self.handler_modules)
 
         self._queue = JobQueue(self.db_path)
         self._shutdown = False
         self._current_job: Optional[Job] = None
-        self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix=f"queueue-{self.worker_id[:8]}"
+        self._last_stale_check = 0.0
+        self._executor = self._new_executor()
+
+    def _new_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        return concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix=f"queueue-{self.worker_id[:8]}",
         )
+
+    def _replace_executor(self) -> None:
+        """Abandon the current pool (e.g. after timeout) so new work can proceed."""
+        old = self._executor
+        self._executor = self._new_executor()
+        try:
+            old.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.exception("failed to shut down abandoned executor")
 
     @staticmethod
     def _default_worker_id() -> str:
@@ -96,18 +133,24 @@ class Worker:
         signal.signal(signal.SIGINT, self.request_shutdown)
         signal.signal(signal.SIGTERM, self.request_shutdown)
 
+    def _maybe_requeue_stale(self) -> None:
+        if not self.recover_stale:
+            return
+        now = time.monotonic()
+        if (now - self._last_stale_check) < self.stale_check_interval:
+            return
+        self._last_stale_check = now
+        requeued = self._queue.requeue_stale(self.stale_after_seconds)
+        if requeued:
+            logger.warning("crash recovery: requeued stale jobs %s", requeued)
+
     def run_once(self) -> bool:
         """
         Claim and process at most one job.
 
         Returns True if a job was processed, False if none available.
         """
-        if self.recover_stale:
-            requeued = self._queue.requeue_stale(self.stale_after_seconds)
-            if requeued:
-                logger.warning(
-                    "crash recovery: requeued stale jobs %s", requeued
-                )
+        self._maybe_requeue_stale()
 
         job = self._queue.claim(self.worker_id)
         if job is None:
@@ -159,6 +202,10 @@ class Worker:
         while not self._shutdown and time.monotonic() < end:
             time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
+    def _stop_heartbeat(self, stop_hb: threading.Event, hb_thread: threading.Thread) -> None:
+        stop_hb.set()
+        hb_thread.join(timeout=max(2.0, self.heartbeat_interval * 2))
+
     def _process(self, job: Job) -> None:
         if not job.claim_token:
             raise RuntimeError(f"job {job.id} missing claim_token after claim")
@@ -185,7 +232,58 @@ class Worker:
         )
         hb_thread.start()
         try:
-            result = self._execute_with_timeout(job)
+            try:
+                result = self._execute_with_timeout(job)
+            except JobTimeoutError as e:
+                # Stop heartbeats before finalizing; do not requeue while the
+                # original handler thread may still be running (prevents double
+                # execution). Replace executor so this worker can continue.
+                self._stop_heartbeat(stop_hb, hb_thread)
+                self._replace_executor()
+                exc = e
+                error_text = f"{type(e).__name__}: {e}"
+                logger.warning(
+                    "job %s timed out — marking failed without requeue "
+                    "(handler may still be running on abandoned thread)",
+                    job.id,
+                )
+                updated = self._queue.fail(
+                    job.id,
+                    self.worker_id,
+                    error=error_text,
+                    claim_token=job.claim_token,
+                    requeue=False,
+                )
+                if updated is None:
+                    logger.error(
+                        "fail after timeout lost claim for job %s", job.id
+                    )
+                else:
+                    logger.info("job %s now status=%s", job.id, updated.status.value)
+                return
+            except Exception as e:
+                self._stop_heartbeat(stop_hb, hb_thread)
+                exc = e
+                error_text = f"{type(e).__name__}: {e}"
+                tb = traceback.format_exc()
+                logger.warning("job %s failed: %s\n%s", job.id, error_text, tb)
+                updated = self._queue.fail(
+                    job.id,
+                    self.worker_id,
+                    error=error_text,
+                    claim_token=job.claim_token,
+                )
+                if updated is None:
+                    logger.error(
+                        "fail/requeue failed for job %s — claim fenced or ownership lost",
+                        job.id,
+                    )
+                else:
+                    logger.info("job %s now status=%s", job.id, updated.status.value)
+                return
+
+            # Success path: stop heartbeat before complete (single-thread DB use).
+            self._stop_heartbeat(stop_hb, hb_thread)
             updated = self._queue.complete(
                 job.id,
                 self.worker_id,
@@ -200,27 +298,9 @@ class Worker:
                 )
             else:
                 logger.info("job %s succeeded", job.id)
-        except Exception as e:
-            exc = e
-            error_text = f"{type(e).__name__}: {e}"
-            tb = traceback.format_exc()
-            logger.warning("job %s failed: %s\n%s", job.id, error_text, tb)
-            updated = self._queue.fail(
-                job.id,
-                self.worker_id,
-                error=error_text,
-                claim_token=job.claim_token,
-            )
-            if updated is None:
-                logger.error(
-                    "fail/requeue failed for job %s — claim fenced or ownership lost",
-                    job.id,
-                )
-            else:
-                logger.info("job %s now status=%s", job.id, updated.status.value)
         finally:
-            stop_hb.set()
-            hb_thread.join(timeout=2.0)
+            if not stop_hb.is_set():
+                self._stop_heartbeat(stop_hb, hb_thread)
             if self.on_job_end:
                 final = self._queue.get(job.id) or job
                 self.on_job_end(final, exc)
