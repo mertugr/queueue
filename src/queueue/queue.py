@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
-from queueue.db import DEFAULT_PRIORITY, connect, init_db
+from queueue.db import (
+    DEFAULT_PRIORITY,
+    MAX_KEY_LENGTH,
+    MAX_LIST_LIMIT,
+    MAX_PAYLOAD_BYTES,
+    MAX_RESULT_BYTES,
+    MAX_RETRIES,
+    MAX_TIMEOUT_SECONDS,
+    MIN_STALE_AFTER,
+    connect,
+    init_db,
+)
 from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
@@ -91,7 +103,7 @@ class JobQueue:
         max_retries: int = 3,
         timeout_seconds: float = 60.0,
         delay_seconds: float = 0.0,
-        on_duplicate: str = "return_existing",
+        on_duplicate: Literal["return_existing", "error"] = "return_existing",
     ) -> Job:
         """
         Insert a new pending job and return it.
@@ -114,8 +126,14 @@ class JobQueue:
                 raise ValueError("job_type must be non-empty")
             if max_retries < 0:
                 raise ValueError("max_retries must be >= 0")
+            if max_retries > MAX_RETRIES:
+                raise ValueError(f"max_retries must be <= {MAX_RETRIES}")
             if timeout_seconds <= 0:
                 raise ValueError("timeout_seconds must be > 0")
+            if timeout_seconds > MAX_TIMEOUT_SECONDS:
+                raise ValueError(
+                    f"timeout_seconds must be <= {MAX_TIMEOUT_SECONDS}"
+                )
             if delay_seconds < 0:
                 raise ValueError("delay_seconds must be >= 0")
             if on_duplicate not in ("return_existing", "error"):
@@ -133,6 +151,10 @@ class JobQueue:
                 job_key = str(key).strip()
                 if not job_key:
                     raise ValueError("key must be non-empty")
+                if len(job_key) > MAX_KEY_LENGTH:
+                    raise ValueError(
+                        f"key length must be <= {MAX_KEY_LENGTH} characters"
+                    )
 
             now = _utcnow()
             if delay_seconds > 0:
@@ -144,6 +166,10 @@ class JobQueue:
                 available_at = now
 
             payload_json = json.dumps(payload or {})
+            if len(payload_json.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+                raise ValueError(
+                    f"payload exceeds max size of {MAX_PAYLOAD_BYTES} bytes"
+                )
 
             # Atomic insert-or-detect under IMMEDIATE lock so concurrent submits
             # with the same key cannot both create a row.
@@ -238,10 +264,18 @@ class JobQueue:
         with self._lock:
             if limit < 1:
                 raise ValueError("limit must be >= 1")
+            if limit > MAX_LIST_LIMIT:
+                raise ValueError(f"limit must be <= {MAX_LIST_LIMIT}")
             clauses: list[str] = []
             params: list[Any] = []
             if status is not None:
-                status_val = status.value if isinstance(status, JobStatus) else status
+                if isinstance(status, JobStatus):
+                    status_val = status.value
+                else:
+                    try:
+                        status_val = JobStatus(status).value
+                    except ValueError as e:
+                        raise ValueError(f"invalid status: {status!r}") from e
                 clauses.append("status = ?")
                 params.append(status_val)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -257,7 +291,13 @@ class JobQueue:
             if status is None:
                 row = self._conn.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()
             else:
-                status_val = status.value if isinstance(status, JobStatus) else status
+                if isinstance(status, JobStatus):
+                    status_val = status.value
+                else:
+                    try:
+                        status_val = JobStatus(status).value
+                    except ValueError as e:
+                        raise ValueError(f"invalid status: {status!r}") from e
                 row = self._conn.execute(
                     "SELECT COUNT(*) AS c FROM jobs WHERE status = ?", (status_val,)
                 ).fetchone()
@@ -299,8 +339,7 @@ class JobQueue:
 
                 job_id = row["id"]
                 claim_token = uuid.uuid4().hex
-                cur = self._conn.execute(
-                    """
+                update_sql = """
                     UPDATE jobs
                     SET status = 'running',
                         worker_id = ?,
@@ -311,17 +350,29 @@ class JobQueue:
                         updated_at = ?,
                         error = NULL
                     WHERE id = ? AND status = 'pending'
-                    """,
-                    (worker_id, claim_token, now, now, now, job_id),
-                )
-                if cur.rowcount != 1:
-                    # Lost a race (should be rare under BEGIN IMMEDIATE) — retry next loop.
-                    self._conn.execute("COMMIT")
-                    return None
+                """
+                params = (worker_id, claim_token, now, now, now, job_id)
+                claimed = None
+                # Prefer RETURNING * (SQLite 3.35+) to avoid a second SELECT (#22).
+                try:
+                    cur = self._conn.execute(
+                        update_sql + " RETURNING *",
+                        params,
+                    )
+                    claimed = cur.fetchone()
+                    if claimed is None:
+                        # Lost a race (should be rare under BEGIN IMMEDIATE).
+                        self._conn.execute("COMMIT")
+                        return None
+                except sqlite3.OperationalError:
+                    cur = self._conn.execute(update_sql, params)
+                    if cur.rowcount != 1:
+                        self._conn.execute("COMMIT")
+                        return None
+                    claimed = self._conn.execute(
+                        "SELECT * FROM jobs WHERE id = ?", (job_id,)
+                    ).fetchone()
 
-                claimed = self._conn.execute(
-                    "SELECT * FROM jobs WHERE id = ?", (job_id,)
-                ).fetchone()
                 self._conn.execute("COMMIT")
                 return _row_to_job(claimed) if claimed else None
             except Exception:
@@ -354,6 +405,12 @@ class JobQueue:
                 result_str = result
             else:
                 result_str = json.dumps(result)
+            if result_str is not None and (
+                len(result_str.encode("utf-8")) > MAX_RESULT_BYTES
+            ):
+                raise ValueError(
+                    f"result exceeds max size of {MAX_RESULT_BYTES} bytes"
+                )
 
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -717,8 +774,10 @@ class JobQueue:
         Returns the list of requeued job ids.
         """
         with self._lock:
-            if stale_after_seconds <= 0:
-                raise ValueError("stale_after_seconds must be > 0")
+            if stale_after_seconds < MIN_STALE_AFTER:
+                raise ValueError(
+                    f"stale_after_seconds must be >= {MIN_STALE_AFTER}"
+                )
 
             cutoff_ts = datetime.now(timezone.utc).timestamp() - stale_after_seconds
             cutoff = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime(
@@ -776,3 +835,54 @@ class JobQueue:
                 out[r["status"]] = int(r["c"])
             out["total"] = sum(out[s.value] for s in JobStatus)
             return out
+
+    # ------------------------------------------------------------------ wait
+
+    def wait_for(
+        self,
+        job_id: int,
+        timeout: Optional[float] = None,
+        poll_interval: float = 0.1,
+    ) -> Job:
+        """
+        Poll until *job_id* reaches a terminal status and return the job.
+
+        Args:
+            job_id: Job to wait for.
+            timeout: Maximum seconds to wait. ``None`` waits indefinitely.
+            poll_interval: Seconds between ``get`` polls (default 0.1).
+
+        Returns:
+            The job snapshot in a terminal status.
+
+        Raises:
+            ValueError: If the job does not exist, or *poll_interval* is invalid.
+            TimeoutError: If *timeout* elapses before a terminal status.
+        """
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be > 0")
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be >= 0")
+
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            job = self.get(job_id)
+            if job is None:
+                raise ValueError(f"job {job_id} not found")
+            if job.status.is_terminal():
+                return job
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out waiting for job {job_id} "
+                    f"(last status={job.status.value})"
+                )
+            sleep_for = poll_interval
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"timed out waiting for job {job_id} "
+                        f"(last status={job.status.value})"
+                    )
+                sleep_for = min(poll_interval, remaining)
+            time.sleep(sleep_for)
