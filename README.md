@@ -166,7 +166,7 @@ To run again, use a **new key**, or **purge** the old row and re-submit. With `o
 | `--stale-after` | `stale_after_seconds=` | Lease expiry for reclaim (default 30) |
 | `--no-recover` | `recover_stale=False` | Disable stale requeue in worker |
 | `--handlers-module` | `handler_modules=[…]` | Import path(s) for `@register` (repeatable / list) |
-| *(Python only)* | `stop_when_empty=True` | Exit when a poll finds no claimable job (no CLI flag yet) |
+| `work --stop-when-empty` | `Worker.run(stop_when_empty=True)` | Exit when a poll finds no claimable job |
 | `queueue supervise -n N` | `Supervisor(…, num_workers=N)` | Process pool + restart |
 
 ### Built-in handlers
