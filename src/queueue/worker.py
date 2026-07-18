@@ -71,6 +71,7 @@ class Worker:
         recover_stale: bool = True,
         stale_check_interval: Optional[float] = None,
         heartbeat_interval: Optional[float] = None,
+        retry_delay_seconds: float = 0.0,
         handler_modules: Optional[Sequence[str]] = None,
         on_job_start: Optional[Callable[[Job], None]] = None,
         on_job_end: Optional[Callable[[Job, Optional[Exception]], None]] = None,
@@ -90,6 +91,9 @@ class Worker:
             if heartbeat_interval is not None
             else max(0.05, stale_after_seconds / 3.0)
         )
+        if retry_delay_seconds < 0:
+            raise ValueError("retry_delay_seconds must be >= 0")
+        self.retry_delay_seconds = retry_delay_seconds
         self.handler_modules = list(handler_modules or [])
         self.on_job_start = on_job_start
         self.on_job_end = on_job_end
@@ -242,12 +246,21 @@ class Worker:
                 tb = traceback.format_exc()
                 if isinstance(e, HandlerProcessError) and e.tb:
                     tb = e.tb
-                logger.warning("job %s failed: %s\n%s", job.id, error_text, tb)
+                # Log id/type/attempt + error only — never dump full job payload.
+                logger.warning(
+                    "job %s type=%s attempt=%s failed: %s\n%s",
+                    job.id,
+                    job.job_type,
+                    job.attempts,
+                    error_text,
+                    tb,
+                )
                 updated = self._queue.fail(
                     job.id,
                     self.worker_id,
                     error=error_text,
                     claim_token=job.claim_token,
+                    delay_seconds=self.retry_delay_seconds,
                 )
                 if updated is None:
                     logger.error(

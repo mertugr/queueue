@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from queueue import __version__
+from queueue.db import MAX_RETRIES, MAX_TIMEOUT_SECONDS
 from queueue.handlers import list_handlers
 from queueue.models import Job, JobStatus
 from queueue.queue import JobQueue
@@ -18,6 +19,9 @@ from queueue.supervisor import Supervisor
 from queueue.worker import Worker
 
 DEFAULT_DB = os.environ.get("QUEUEUE_DB", "queueue.db")
+
+# Supervisor pool size upper bound (#13)
+MAX_WORKERS = 256
 
 
 def _fmt_job(job: Job, verbose: bool = False) -> str:
@@ -48,6 +52,31 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
 
 def cmd_submit(args: argparse.Namespace) -> int:
     from queueue.models import DuplicateJobError
+
+    if args.max_retries > MAX_RETRIES:
+        print(
+            f"max_retries must be <= {MAX_RETRIES} (got {args.max_retries})",
+            file=sys.stderr,
+        )
+        return 2
+    if args.max_retries < 0:
+        print(
+            f"max_retries must be >= 0 (got {args.max_retries})",
+            file=sys.stderr,
+        )
+        return 2
+    if args.timeout > MAX_TIMEOUT_SECONDS:
+        print(
+            f"timeout must be <= {MAX_TIMEOUT_SECONDS:g}s (got {args.timeout})",
+            file=sys.stderr,
+        )
+        return 2
+    if args.timeout <= 0:
+        print(
+            f"timeout must be > 0 (got {args.timeout})",
+            file=sys.stderr,
+        )
+        return 2
 
     payload = {}
     if args.payload:
@@ -227,13 +256,29 @@ def cmd_work(args: argparse.Namespace) -> int:
         handler_modules=args.handlers_module or [],
     ) as worker:
         worker.install_signal_handlers()
-        processed = worker.run(max_jobs=args.max_jobs)
+        processed = worker.run(
+            max_jobs=args.max_jobs,
+            stop_when_empty=args.stop_when_empty,
+        )
     print(f"worker exited after processing {processed} job(s)")
     return 0
 
 
 
 def cmd_supervise(args: argparse.Namespace) -> int:
+    if args.workers > MAX_WORKERS:
+        print(
+            f"workers must be <= {MAX_WORKERS} (got {args.workers})",
+            file=sys.stderr,
+        )
+        return 2
+    if args.workers < 1:
+        print(
+            f"workers must be >= 1 (got {args.workers})",
+            file=sys.stderr,
+        )
+        return 2
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -397,7 +442,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_purge.set_defaults(func=cmd_purge)
 
     p_work = sub.add_parser("work", help="run a worker process")
-    p_work.add_argument("--worker-id", default=None, help="stable worker id (optional)")
+    p_work.add_argument(
+        "--worker-id",
+        default=None,
+        help="stable worker id (optional; must be unique per live process)",
+    )
     p_work.add_argument(
         "--poll-interval",
         type=float,
@@ -409,6 +458,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="exit after processing this many jobs",
+    )
+    p_work.add_argument(
+        "--stop-when-empty",
+        action="store_true",
+        help="exit when the queue has no claimable jobs (drain mode)",
     )
     p_work.add_argument(
         "--stale-after",
@@ -441,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=2,
-        help="number of worker processes (default: 2)",
+        help=f"number of worker processes (default: 2, max: {MAX_WORKERS})",
     )
     p_supervise.add_argument(
         "--poll-interval",
@@ -505,11 +559,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_db_path(db: str) -> Optional[str]:
+    """
+    Normalize *db*. If QUEUEUE_DB_BASE is set, resolve *db* under that base
+    and reject paths that escape it.
+
+    Returns the resolved path string, or None if the path escapes the base
+    (after printing an error to stderr).
+    """
+    base_env = os.environ.get("QUEUEUE_DB_BASE")
+    if not base_env:
+        return str(Path(db))
+
+    base = Path(base_env).expanduser().resolve()
+    candidate = Path(db).expanduser()
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        print(
+            f"db path {resolved} escapes QUEUEUE_DB_BASE={base}",
+            file=sys.stderr,
+        )
+        return None
+    return str(resolved)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    # Normalize db path
-    args.db = str(Path(args.db))
+    resolved = _resolve_db_path(args.db)
+    if resolved is None:
+        return 2
+    args.db = resolved
     return int(args.func(args))
 
 
