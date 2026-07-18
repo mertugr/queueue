@@ -11,6 +11,7 @@ Workers claim pending jobs atomically, run registered handlers with **per-job ti
 | **Enqueue** | Submit jobs with type, JSON payload, max retries, timeout, optional delay |
 | **Unique keys** | Every job has a key; re-submitting the same key never creates a duplicate |
 | **Priority** | Integer priority; higher values are claimed first (FIFO within a priority) |
+| **Tags** | Optional labels on jobs (`enqueue(..., tags=[...])` / `submit --tag X`); filter with `list_jobs(tag=...)` |
 | **Atomic claim** | `BEGIN IMMEDIATE` + status check so only one worker owns a job |
 | **Retries** | Failed jobs return to `pending` until attempts are exhausted |
 | **Per-job timeout** | Handler runs in a thread pool with `future.result(timeout=…)` |
@@ -58,6 +59,7 @@ Requires **Python 3.10+**. No runtime dependencies beyond the stdlib.
 queueue submit echo -p '{"message":"hello"}'
 queueue submit echo -k order-42 -p '{"message":"hello"}'  # idempotent by key
 queueue submit echo -k urgent --priority 10 -p '{"message":"soon"}'
+queueue submit echo --tag batch --tag nightly -p '{"message":"tagged"}'
 
 # List jobs
 queueue list
@@ -141,8 +143,8 @@ Register your own with `@register("my_type")`.
 ## CLI reference
 
 ```
-queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--priority N] [--fail-if-exists]
-                                    [--max-retries N] [--timeout SEC] [--delay SEC]
+queueue [--db PATH] submit TYPE [-p JSON] [-k KEY] [--priority N] [--tag TAG]
+                                    [--fail-if-exists] [--max-retries N] [--timeout SEC] [--delay SEC]
 queueue [--db PATH] list [--status STATUS] [--limit N] [-v]
 queueue [--db PATH] status JOB_ID [--stats]
 queueue [--db PATH] cancel JOB_ID

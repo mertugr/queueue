@@ -43,6 +43,8 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
         lines.append(f"  result={job.result}")
     if job.error is not None:
         lines.append(f"  error={job.error}")
+    if job.tags:
+        lines.append(f"  tags={','.join(job.tags)}")
     return "\n".join(lines)
 
 
@@ -67,8 +69,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 timeout_seconds=args.timeout,
                 delay_seconds=args.delay,
                 on_duplicate=on_duplicate,
+                tags=args.tag or None,
             )
     except DuplicateJobError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except ValueError as e:
         print(str(e), file=sys.stderr)
         return 1
     action = "exists" if existed else "enqueued"
@@ -76,6 +82,56 @@ def cmd_submit(args: argparse.Namespace) -> int:
         f"{action} job #{job.id} key={job.key} "
         f"type={job.job_type} priority={job.priority} status={job.status.value}"
     )
+    return 0
+
+
+def cmd_submit_bulk(args: argparse.Namespace) -> int:
+    """Enqueue many jobs from a JSON array (file path or stdin ``-``)."""
+    from queueue.models import DuplicateJobError
+
+    source = args.file
+    try:
+        if source == "-":
+            raw_text = sys.stdin.read()
+        else:
+            raw_text = Path(source).read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except FileNotFoundError:
+        print(f"file not found: {source}", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as e:
+        print(f"invalid JSON: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"cannot read {source}: {e}", file=sys.stderr)
+        return 1
+
+    if not isinstance(data, list):
+        print("expected a JSON array of job objects", file=sys.stderr)
+        return 1
+
+    on_duplicate = "error" if args.fail_if_exists else "return_existing"
+    try:
+        with JobQueue(args.db) as q:
+            before = q.count()
+            jobs = q.enqueue_bulk(data, on_duplicate=on_duplicate)
+            after = q.count()
+    except DuplicateJobError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    created = after - before
+    existing = len(jobs) - created
+    print(
+        f"bulk: {len(jobs)} returned "
+        f"({created} enqueued, {existing} existing)"
+    )
+    if args.verbose:
+        for job in jobs:
+            print(_fmt_job(job, verbose=False))
     return 0
 
 
@@ -331,7 +387,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit with error if a job with the same key already exists",
     )
+    p_submit.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        metavar="TAG",
+        help="label for the job (repeatable; alphanumeric/dash/underscore/colon)",
+    )
     p_submit.set_defaults(func=cmd_submit)
+
+    p_submit_bulk = sub.add_parser(
+        "submit-bulk",
+        help="enqueue many jobs from a JSON array file (or stdin with -)",
+    )
+    p_submit_bulk.add_argument(
+        "file",
+        help='path to JSON array file, or "-" to read from stdin',
+    )
+    p_submit_bulk.add_argument(
+        "--fail-if-exists",
+        action="store_true",
+        help="abort the whole batch if any job key already exists",
+    )
+    p_submit_bulk.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="print each returned job",
+    )
+    p_submit_bulk.set_defaults(func=cmd_submit_bulk)
 
     p_list = sub.add_parser("list", help="list jobs")
     p_list.add_argument(

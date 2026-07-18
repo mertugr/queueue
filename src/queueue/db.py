@@ -12,6 +12,9 @@ PathLike = Union[str, Path]
 # Default priority for new jobs and migrated rows (higher = claimed sooner).
 DEFAULT_PRIORITY = 0
 
+# Max jobs accepted in a single enqueue_bulk call.
+MAX_BULK_ENQUEUE = 10_000
+
 # Create table only. Indexes are applied after migrations so older DBs that
 # lack new columns do not fail during CREATE INDEX.
 TABLE_SQL = """
@@ -34,7 +37,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     heartbeat_at    TEXT,
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL,
-    available_at    TEXT    NOT NULL
+    available_at    TEXT    NOT NULL,
+    tags            TEXT    NOT NULL DEFAULT '[]'
 );
 """
 
@@ -97,6 +101,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     - priority (default 0) for pre-priority schemas
     - claim index rebuilt for priority-aware ordering
     - claim_token / heartbeat_at for crash recovery fencing
+    - tags (JSON array of strings) for job labelling
     """
     if not _table_exists(conn, "jobs"):
         return
@@ -140,6 +145,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "heartbeat_at" not in cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT")
         cols = _table_columns(conn, "jobs")
+
+    # --- tags (JSON array of strings) ---
+    if "tags" not in cols:
+        # SQLite fills existing rows with the DEFAULT value.
+        conn.execute("ALTER TABLE jobs ADD COLUMN tags TEXT DEFAULT '[]'")
+        cols = _table_columns(conn, "jobs")
+
+    # Backfill null/empty tags to a valid empty JSON array.
+    if "tags" in cols:
+        conn.execute(
+            "UPDATE jobs SET tags = '[]' WHERE tags IS NULL OR tags = ''"
+        )
 
 
 def _ensure_indexes(conn: sqlite3.Connection) -> None:

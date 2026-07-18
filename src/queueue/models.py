@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
@@ -57,6 +57,7 @@ class Job:
     created_at: str
     updated_at: str
     available_at: str
+    tags: list[str] = field(default_factory=list)
 
     @property
     def can_retry(self) -> bool:

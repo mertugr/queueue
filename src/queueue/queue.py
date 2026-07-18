@@ -3,21 +3,68 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
-from queueue.db import DEFAULT_PRIORITY, connect, init_db
+from queueue.db import (
+    DEFAULT_PRIORITY,
+    MAX_BULK_ENQUEUE,
+    connect,
+    init_db,
+    _table_columns,
+)
 from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
 
+# Tag rules: alphanumeric, dash, underscore, colon; max 64 chars each; max 32 tags.
+_TAG_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+_MAX_TAGS = 32
+_MAX_TAG_LEN = 64
+
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _normalize_tags(tags: Optional[Sequence[str]]) -> list[str]:
+    """
+    Normalize tag list: strip, drop empty, unique (preserve order).
+
+    Raises ValueError for invalid tags, too many tags, or over-length tags.
+    Allowed characters: alphanumeric, dash, underscore, colon.
+    """
+    if tags is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        if raw is None:
+            continue
+        tag = str(raw).strip()
+        if not tag:
+            continue
+        if len(tag) > _MAX_TAG_LEN:
+            raise ValueError(
+                f"tag exceeds max length of {_MAX_TAG_LEN} characters: {tag!r}"
+            )
+        if not _TAG_RE.match(tag):
+            raise ValueError(
+                f"invalid tag {tag!r}: only alphanumeric, dash, underscore, "
+                "and colon are allowed"
+            )
+        if tag in seen:
+            continue
+        seen.add(tag)
+        out.append(tag)
+    if len(out) > _MAX_TAGS:
+        raise ValueError(f"at most {_MAX_TAGS} tags allowed (got {len(out)})")
+    return out
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:
@@ -34,6 +81,14 @@ def _row_to_job(row: sqlite3.Row) -> Job:
     keys = row.keys()
     claim_token = row["claim_token"] if "claim_token" in keys else None
     heartbeat_at = row["heartbeat_at"] if "heartbeat_at" in keys else None
+    if "tags" in keys and row["tags"]:
+        try:
+            parsed = json.loads(row["tags"])
+            tags = [str(t) for t in parsed] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            tags = []
+    else:
+        tags = []
     return Job(
         id=row["id"],
         key=key,
@@ -53,6 +108,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         available_at=row["available_at"],
+        tags=tags,
     )
 
 
@@ -68,6 +124,12 @@ class JobQueue:
         self._lock = threading.RLock()
         self._conn = connect(self.db_path)
         init_db(self._conn)
+        # Per-instance cache of status counts; None means dirty / cold.
+        self._stats_cache: Optional[dict[str, int]] = None
+
+    def _invalidate_stats(self) -> None:
+        """Drop cached status counts so the next stats() re-queries the DB."""
+        self._stats_cache = None
 
     def close(self) -> None:
         with self._lock:
@@ -92,6 +154,7 @@ class JobQueue:
         timeout_seconds: float = 60.0,
         delay_seconds: float = 0.0,
         on_duplicate: str = "return_existing",
+        tags: Optional[Sequence[str]] = None,
     ) -> Job:
         """
         Insert a new pending job and return it.
@@ -108,6 +171,9 @@ class JobQueue:
 
         *priority* controls claim order: higher values are claimed before lower
         ones; ties break by lower id (FIFO within the same priority).
+
+        *tags* is an optional sequence of labels (max 32; each max 64 chars;
+        alphanumeric / dash / underscore / colon). Stored as a JSON array.
         """
         with self._lock:
             if not job_type:
@@ -126,6 +192,9 @@ class JobQueue:
                 priority_i = int(priority)
             except (TypeError, ValueError) as e:
                 raise ValueError("priority must be an integer") from e
+
+            tags_list = _normalize_tags(tags)
+            tags_json = json.dumps(tags_list)
 
             if key is None:
                 job_key = uuid.uuid4().hex
@@ -165,8 +234,8 @@ class JobQueue:
                     INSERT INTO jobs (
                         job_key, job_type, payload, status, priority, attempts,
                         max_retries, timeout_seconds, created_at, updated_at,
-                        available_at
-                    ) VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?)
+                        available_at, tags
+                    ) VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job_key,
@@ -178,6 +247,7 @@ class JobQueue:
                         now,
                         now,
                         available_at,
+                        tags_json,
                     ),
                 )
                 job_id = cur.lastrowid
@@ -186,6 +256,7 @@ class JobQueue:
                     "SELECT * FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 assert row is not None
                 return _row_to_job(row)
             except DuplicateJobError:
@@ -203,6 +274,246 @@ class JobQueue:
                 if on_duplicate == "error":
                     raise DuplicateJobError(job_key, job.id) from None
                 return job
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def enqueue_bulk(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        on_duplicate: Literal["return_existing", "error"] = "return_existing",
+    ) -> list[Job]:
+        """
+        Insert many pending jobs in a single ``BEGIN IMMEDIATE`` transaction.
+
+        Each *items* entry is a mapping with the same fields as :meth:`enqueue`
+        keyword arguments:
+
+        - required: ``job_type`` (or ``type`` as an alias)
+        - optional: ``payload``, ``key``, ``priority``, ``max_retries``,
+          ``timeout_seconds``, ``delay_seconds``, ``tags``
+
+        *tags* is accepted when the ``tags`` column exists; otherwise it is
+        ignored. Batch size is capped at :data:`queueue.db.MAX_BULK_ENQUEUE`.
+
+        On ``on_duplicate="error"``, a duplicate key aborts the whole batch
+        (full rollback). Empty *items* returns ``[]`` without opening a
+        transaction.
+        """
+        with self._lock:
+            if on_duplicate not in ("return_existing", "error"):
+                raise ValueError(
+                    "on_duplicate must be 'return_existing' or 'error'"
+                )
+            n = len(items)
+            if n == 0:
+                return []
+            if n > MAX_BULK_ENQUEUE:
+                raise ValueError(
+                    f"bulk enqueue size {n} exceeds max of {MAX_BULK_ENQUEUE}"
+                )
+
+            # Optional tags column (other agents may add schema later).
+            cols = _table_columns(self._conn, "jobs")
+            has_tags = "tags" in cols
+
+            # Pre-validate all items before holding the write lock long.
+            prepared: list[tuple[Any, ...]] = []
+            for i, raw in enumerate(items):
+                if not isinstance(raw, Mapping):
+                    raise ValueError(f"items[{i}] must be a mapping")
+                job_type = raw.get("job_type", raw.get("type"))
+                if not job_type or not str(job_type).strip():
+                    raise ValueError(
+                        f"items[{i}]: job_type (or type) must be non-empty"
+                    )
+                job_type = str(job_type)
+
+                payload = raw.get("payload")
+                if payload is None:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    raise ValueError(f"items[{i}]: payload must be a dict")
+
+                max_retries = raw.get("max_retries", 3)
+                try:
+                    max_retries_i = int(max_retries)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: max_retries must be an integer"
+                    ) from e
+                if max_retries_i < 0:
+                    raise ValueError(f"items[{i}]: max_retries must be >= 0")
+
+                timeout_seconds = raw.get("timeout_seconds", 60.0)
+                try:
+                    timeout_f = float(timeout_seconds)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: timeout_seconds must be a number"
+                    ) from e
+                if timeout_f <= 0:
+                    raise ValueError(
+                        f"items[{i}]: timeout_seconds must be > 0"
+                    )
+
+                delay_seconds = raw.get("delay_seconds", 0.0)
+                try:
+                    delay_f = float(delay_seconds)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: delay_seconds must be a number"
+                    ) from e
+                if delay_f < 0:
+                    raise ValueError(
+                        f"items[{i}]: delay_seconds must be >= 0"
+                    )
+
+                priority = raw.get("priority", DEFAULT_PRIORITY)
+                try:
+                    priority_i = int(priority)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(
+                        f"items[{i}]: priority must be an integer"
+                    ) from e
+
+                key = raw.get("key")
+                if key is None:
+                    job_key = uuid.uuid4().hex
+                else:
+                    job_key = str(key).strip()
+                    if not job_key:
+                        raise ValueError(
+                            f"items[{i}]: key must be non-empty"
+                        )
+
+                tags_val: Optional[str] = None
+                if has_tags and "tags" in raw and raw["tags"] is not None:
+                    tags = raw["tags"]
+                    if not isinstance(tags, (list, tuple)):
+                        raise ValueError(
+                            f"items[{i}]: tags must be a list of strings"
+                        )
+                    tags_val = json.dumps([str(t) for t in tags])
+
+                prepared.append(
+                    (
+                        job_key,
+                        job_type,
+                        payload,
+                        priority_i,
+                        max_retries_i,
+                        timeout_f,
+                        delay_f,
+                        tags_val,
+                    )
+                )
+
+            results: list[Job] = []
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for (
+                    job_key,
+                    job_type,
+                    payload,
+                    priority_i,
+                    max_retries_i,
+                    timeout_f,
+                    delay_f,
+                    tags_val,
+                ) in prepared:
+                    existing = self._conn.execute(
+                        "SELECT * FROM jobs WHERE job_key = ?",
+                        (job_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        job = _row_to_job(existing)
+                        if on_duplicate == "error":
+                            raise DuplicateJobError(job_key, job.id)
+                        results.append(job)
+                        continue
+
+                    now = _utcnow()
+                    if delay_f > 0:
+                        available = (
+                            datetime.now(timezone.utc).timestamp() + delay_f
+                        )
+                        available_at = datetime.fromtimestamp(
+                            available, tz=timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    else:
+                        available_at = now
+
+                    payload_json = json.dumps(payload)
+
+                    if has_tags:
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO jobs (
+                                job_key, job_type, payload, status, priority,
+                                attempts, max_retries, timeout_seconds,
+                                created_at, updated_at, available_at, tags
+                            ) VALUES (
+                                ?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                job_key,
+                                job_type,
+                                payload_json,
+                                priority_i,
+                                max_retries_i,
+                                timeout_f,
+                                now,
+                                now,
+                                available_at,
+                                tags_val if tags_val is not None else "[]",
+                            ),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO jobs (
+                                job_key, job_type, payload, status, priority,
+                                attempts, max_retries, timeout_seconds,
+                                created_at, updated_at, available_at
+                            ) VALUES (
+                                ?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                job_key,
+                                job_type,
+                                payload_json,
+                                priority_i,
+                                max_retries_i,
+                                timeout_f,
+                                now,
+                                now,
+                                available_at,
+                            ),
+                        )
+                    job_id = cur.lastrowid
+                    assert job_id is not None
+                    row = self._conn.execute(
+                        "SELECT * FROM jobs WHERE id = ?", (job_id,)
+                    ).fetchone()
+                    assert row is not None
+                    results.append(_row_to_job(row))
+
+                self._conn.execute("COMMIT")
+                self._invalidate_stats()
+                return results
+            except DuplicateJobError:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
@@ -232,9 +543,16 @@ class JobQueue:
         self,
         *,
         status: Optional[JobStatus | str] = None,
+        tag: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Job]:
+        """
+        List jobs, optionally filtered by *status* and/or a single *tag*.
+
+        Tag filter uses SQLite ``json_each`` so membership is exact (not a
+        substring match on the stored JSON text).
+        """
         with self._lock:
             if limit < 1:
                 raise ValueError("limit must be >= 1")
@@ -244,6 +562,15 @@ class JobQueue:
                 status_val = status.value if isinstance(status, JobStatus) else status
                 clauses.append("status = ?")
                 params.append(status_val)
+            if tag is not None:
+                tag_val = str(tag).strip()
+                if not tag_val:
+                    raise ValueError("tag must be non-empty")
+                # Exact tag membership via json_each (avoids LIKE false positives).
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(jobs.tags) WHERE value = ?)"
+                )
+                params.append(tag_val)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.extend([limit, offset])
             rows = self._conn.execute(
@@ -323,6 +650,7 @@ class JobQueue:
                     "SELECT * FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(claimed) if claimed else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -380,6 +708,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -466,6 +795,7 @@ class JobQueue:
 
                 out = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(out) if out else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -508,6 +838,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -555,6 +886,8 @@ class JobQueue:
                         [now, now, *ids, worker_id],
                     )
                 self._conn.execute("COMMIT")
+                if ids:
+                    self._invalidate_stats()
                 return ids
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -584,6 +917,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -653,6 +987,7 @@ class JobQueue:
                     status_vals,
                 )
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -760,14 +1095,22 @@ class JobQueue:
                         [now, now, *ids],
                     )
                 self._conn.execute("COMMIT")
+                if ids:
+                    self._invalidate_stats()
                 return ids
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
 
     def stats(self) -> dict[str, int]:
-        """Return counts keyed by status (and total)."""
+        """Return counts keyed by status (and total).
+
+        Results are cached per JobQueue instance until a status-changing
+        mutation invalidates the cache. Callers always receive a copy.
+        """
         with self._lock:
+            if self._stats_cache is not None:
+                return dict(self._stats_cache)
             rows = self._conn.execute(
                 "SELECT status, COUNT(*) AS c FROM jobs GROUP BY status"
             ).fetchall()
@@ -775,4 +1118,5 @@ class JobQueue:
             for r in rows:
                 out[r["status"]] = int(r["c"])
             out["total"] = sum(out[s.value] for s in JobStatus)
-            return out
+            self._stats_cache = out
+            return dict(out)
