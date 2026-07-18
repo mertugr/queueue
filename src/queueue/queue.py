@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 import sqlite3
@@ -15,9 +16,49 @@ from queueue.models import DuplicateJobError, Job, JobStatus
 
 PathLike = Union[str, Path]
 
+# Tag rules: alphanumeric, dash, underscore, colon; max 64 chars each; max 32 tags.
+_TAG_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
+_MAX_TAGS = 32
+_MAX_TAG_LEN = 64
+
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _normalize_tags(tags: Optional[Sequence[str]]) -> list[str]:
+    """
+    Normalize tag list: strip, drop empty, unique (preserve order).
+
+    Raises ValueError for invalid tags, too many tags, or over-length tags.
+    Allowed characters: alphanumeric, dash, underscore, colon.
+    """
+    if tags is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        if raw is None:
+            continue
+        tag = str(raw).strip()
+        if not tag:
+            continue
+        if len(tag) > _MAX_TAG_LEN:
+            raise ValueError(
+                f"tag exceeds max length of {_MAX_TAG_LEN} characters: {tag!r}"
+            )
+        if not _TAG_RE.match(tag):
+            raise ValueError(
+                f"invalid tag {tag!r}: only alphanumeric, dash, underscore, "
+                "and colon are allowed"
+            )
+        if tag in seen:
+            continue
+        seen.add(tag)
+        out.append(tag)
+    if len(out) > _MAX_TAGS:
+        raise ValueError(f"at most {_MAX_TAGS} tags allowed (got {len(out)})")
+    return out
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:
@@ -34,6 +75,14 @@ def _row_to_job(row: sqlite3.Row) -> Job:
     keys = row.keys()
     claim_token = row["claim_token"] if "claim_token" in keys else None
     heartbeat_at = row["heartbeat_at"] if "heartbeat_at" in keys else None
+    if "tags" in keys and row["tags"]:
+        try:
+            parsed = json.loads(row["tags"])
+            tags = [str(t) for t in parsed] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            tags = []
+    else:
+        tags = []
     return Job(
         id=row["id"],
         key=key,
@@ -53,6 +102,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         available_at=row["available_at"],
+        tags=tags,
     )
 
 
@@ -92,6 +142,7 @@ class JobQueue:
         timeout_seconds: float = 60.0,
         delay_seconds: float = 0.0,
         on_duplicate: str = "return_existing",
+        tags: Optional[Sequence[str]] = None,
     ) -> Job:
         """
         Insert a new pending job and return it.
@@ -108,6 +159,9 @@ class JobQueue:
 
         *priority* controls claim order: higher values are claimed before lower
         ones; ties break by lower id (FIFO within the same priority).
+
+        *tags* is an optional sequence of labels (max 32; each max 64 chars;
+        alphanumeric / dash / underscore / colon). Stored as a JSON array.
         """
         with self._lock:
             if not job_type:
@@ -126,6 +180,9 @@ class JobQueue:
                 priority_i = int(priority)
             except (TypeError, ValueError) as e:
                 raise ValueError("priority must be an integer") from e
+
+            tags_list = _normalize_tags(tags)
+            tags_json = json.dumps(tags_list)
 
             if key is None:
                 job_key = uuid.uuid4().hex
@@ -165,8 +222,8 @@ class JobQueue:
                     INSERT INTO jobs (
                         job_key, job_type, payload, status, priority, attempts,
                         max_retries, timeout_seconds, created_at, updated_at,
-                        available_at
-                    ) VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?)
+                        available_at, tags
+                    ) VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job_key,
@@ -178,6 +235,7 @@ class JobQueue:
                         now,
                         now,
                         available_at,
+                        tags_json,
                     ),
                 )
                 job_id = cur.lastrowid
@@ -232,9 +290,16 @@ class JobQueue:
         self,
         *,
         status: Optional[JobStatus | str] = None,
+        tag: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Job]:
+        """
+        List jobs, optionally filtered by *status* and/or a single *tag*.
+
+        Tag filter uses SQLite ``json_each`` so membership is exact (not a
+        substring match on the stored JSON text).
+        """
         with self._lock:
             if limit < 1:
                 raise ValueError("limit must be >= 1")
@@ -244,6 +309,15 @@ class JobQueue:
                 status_val = status.value if isinstance(status, JobStatus) else status
                 clauses.append("status = ?")
                 params.append(status_val)
+            if tag is not None:
+                tag_val = str(tag).strip()
+                if not tag_val:
+                    raise ValueError("tag must be non-empty")
+                # Exact tag membership via json_each (avoids LIKE false positives).
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(jobs.tags) WHERE value = ?)"
+                )
+                params.append(tag_val)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.extend([limit, offset])
             rows = self._conn.execute(

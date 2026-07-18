@@ -43,6 +43,8 @@ def _fmt_job(job: Job, verbose: bool = False) -> str:
         lines.append(f"  result={job.result}")
     if job.error is not None:
         lines.append(f"  error={job.error}")
+    if job.tags:
+        lines.append(f"  tags={','.join(job.tags)}")
     return "\n".join(lines)
 
 
@@ -67,8 +69,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 timeout_seconds=args.timeout,
                 delay_seconds=args.delay,
                 on_duplicate=on_duplicate,
+                tags=args.tag or None,
             )
     except DuplicateJobError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except ValueError as e:
         print(str(e), file=sys.stderr)
         return 1
     action = "exists" if existed else "enqueued"
@@ -330,6 +336,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-if-exists",
         action="store_true",
         help="exit with error if a job with the same key already exists",
+    )
+    p_submit.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        metavar="TAG",
+        help="label for the job (repeatable; alphanumeric/dash/underscore/colon)",
     )
     p_submit.set_defaults(func=cmd_submit)
 
