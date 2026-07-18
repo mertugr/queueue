@@ -12,6 +12,9 @@ PathLike = Union[str, Path]
 # Default priority for new jobs and migrated rows (higher = claimed sooner).
 DEFAULT_PRIORITY = 0
 
+# Max jobs accepted in a single enqueue_bulk call.
+MAX_BULK_ENQUEUE = 10_000
+
 # Create table only. Indexes are applied after migrations so older DBs that
 # lack new columns do not fail during CREATE INDEX.
 TABLE_SQL = """
