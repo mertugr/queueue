@@ -44,3 +44,16 @@ def spawn_grandchild(payload: dict) -> str:
     )
     time.sleep(60)
     return "done"
+
+
+@register("count_runs", replace=True)
+def count_runs(payload: dict) -> str:
+    """Count runs via optional counter file; used by crash-recovery tests."""
+    path = payload.get("counter_path")
+    if path:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, b"1\n")
+        finally:
+            os.close(fd)
+    return "done"

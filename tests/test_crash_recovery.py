@@ -111,20 +111,19 @@ def test_heartbeat_false_after_reclaim(queue: JobQueue):
     assert queue.heartbeat(job.id, "dead", claim_token=token) is False
 
 
-def test_worker_recovers_stale_and_runs_exactly_once(db_path):
+def test_worker_recovers_stale_and_runs_exactly_once(db_path, tmp_path):
     """End-to-end: simulate crash mid-flight, living worker recovers and finishes once."""
-    runs = []
-    lock = threading.Lock()
-
-    @register("count_runs")
-    def count_runs(payload):
-        with lock:
-            runs.append(payload["n"])
-        return "done"
+    counter = tmp_path / "runs.txt"
+    counter.write_text("")
+    mods = ["tests.fixtures.process_handlers"]
 
     with JobQueue(db_path) as q:
-        job = q.enqueue("count_runs", {"n": 1}, key="once", max_retries=2)
-        # Simulate a crashed worker: claim then die without complete
+        job = q.enqueue(
+            "count_runs",
+            {"n": 1, "counter_path": str(counter)},
+            key="once",
+            max_retries=2,
+        )
         dead = q.claim("crashed")
         assert dead is not None
         _backdate_lease(q, job.id, 120)
@@ -136,6 +135,8 @@ def test_worker_recovers_stale_and_runs_exactly_once(db_path):
         stale_after_seconds=1.0,
         heartbeat_interval=0.05,
         recover_stale=True,
+        stale_check_interval=0.0,  # always check stale on first run_once
+        handler_modules=mods,
     ) as w:
         assert w.run_once() is True
 
@@ -143,9 +144,10 @@ def test_worker_recovers_stale_and_runs_exactly_once(db_path):
         done = q.get(job.id)
         assert done is not None
         assert done.status == JobStatus.SUCCEEDED
-        assert done.attempts == 1  # requeue restored attempts, then one successful claim
+        assert done.attempts == 1
 
-    assert runs == [1]
+    lines = [ln for ln in counter.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 1
 
 
 def test_two_workers_only_one_completes_after_recovery(db_path):
