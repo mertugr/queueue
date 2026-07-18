@@ -12,6 +12,17 @@ PathLike = Union[str, Path]
 # Default priority for new jobs and migrated rows (higher = claimed sooner).
 DEFAULT_PRIORITY = 0
 
+# Size limits (#11)
+MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_RESULT_BYTES = 256 * 1024
+MAX_KEY_LENGTH = 512
+MAX_LIST_LIMIT = 10000
+
+# Upper bounds (#13)
+MAX_RETRIES = 1000
+MAX_TIMEOUT_SECONDS = 86400
+MIN_STALE_AFTER = 0.1
+
 # Create table only. Indexes are applied after migrations so older DBs that
 # lack new columns do not fail during CREATE INDEX.
 TABLE_SQL = """
@@ -43,7 +54,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_key
     ON jobs (job_key);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_claim
-    ON jobs (priority DESC, id ASC)
+    ON jobs (available_at, priority DESC, id ASC)
     WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status
@@ -143,10 +154,21 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_indexes(conn: sqlite3.Connection) -> None:
-    """Create indexes after columns are known to exist (idempotent, no DROP)."""
+    """Create indexes after columns are known to exist (idempotent).
+
+    Recreates ``idx_jobs_claim`` only when the stored definition lacks
+    ``available_at`` so upgrades pick up the claim filter (#21) without
+    dropping on every open.
+    """
     if not _table_exists(conn, "jobs"):
         return
-    # CREATE IF NOT EXISTS only — avoid DROP on every open (locks under concurrency).
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_jobs_claim'"
+    ).fetchone()
+    if row is not None:
+        sql = row["sql"] if isinstance(row, sqlite3.Row) else row[0]
+        if sql is None or "available_at" not in sql:
+            conn.execute("DROP INDEX IF EXISTS idx_jobs_claim")
     conn.executescript(INDEXES_SQL)
 
 
