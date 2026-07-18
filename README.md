@@ -92,6 +92,7 @@ queueue supervise -n 4
 ```
 
 Database path defaults to `queueue.db` in the current directory, or `$QUEUEUE_DB`.
+If `$QUEUEUE_DB_BASE` is set, `--db` paths are resolved under that directory (path escape is rejected).
 
 ```bash
 queueue --db /tmp/myqueue.db submit echo -p '{}'
