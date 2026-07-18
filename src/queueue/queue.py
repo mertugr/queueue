@@ -68,6 +68,12 @@ class JobQueue:
         self._lock = threading.RLock()
         self._conn = connect(self.db_path)
         init_db(self._conn)
+        # Per-instance cache of status counts; None means dirty / cold.
+        self._stats_cache: Optional[dict[str, int]] = None
+
+    def _invalidate_stats(self) -> None:
+        """Drop cached status counts so the next stats() re-queries the DB."""
+        self._stats_cache = None
 
     def close(self) -> None:
         with self._lock:
@@ -186,6 +192,7 @@ class JobQueue:
                     "SELECT * FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 assert row is not None
                 return _row_to_job(row)
             except DuplicateJobError:
@@ -323,6 +330,7 @@ class JobQueue:
                     "SELECT * FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(claimed) if claimed else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -380,6 +388,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -466,6 +475,7 @@ class JobQueue:
 
                 out = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(out) if out else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -508,6 +518,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -555,6 +566,8 @@ class JobQueue:
                         [now, now, *ids, worker_id],
                     )
                 self._conn.execute("COMMIT")
+                if ids:
+                    self._invalidate_stats()
                 return ids
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -584,6 +597,7 @@ class JobQueue:
                     return None
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return _row_to_job(row) if row else None
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -653,6 +667,7 @@ class JobQueue:
                     status_vals,
                 )
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -760,14 +775,22 @@ class JobQueue:
                         [now, now, *ids],
                     )
                 self._conn.execute("COMMIT")
+                if ids:
+                    self._invalidate_stats()
                 return ids
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
 
     def stats(self) -> dict[str, int]:
-        """Return counts keyed by status (and total)."""
+        """Return counts keyed by status (and total).
+
+        Results are cached per JobQueue instance until a status-changing
+        mutation invalidates the cache. Callers always receive a copy.
+        """
         with self._lock:
+            if self._stats_cache is not None:
+                return dict(self._stats_cache)
             rows = self._conn.execute(
                 "SELECT status, COUNT(*) AS c FROM jobs GROUP BY status"
             ).fetchall()
@@ -775,4 +798,5 @@ class JobQueue:
             for r in rows:
                 out[r["status"]] = int(r["c"])
             out["total"] = sum(out[s.value] for s in JobStatus)
-            return out
+            self._stats_cache = out
+            return dict(out)
