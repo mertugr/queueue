@@ -506,6 +506,7 @@ class JobQueue:
                     results.append(_row_to_job(row))
 
                 self._conn.execute("COMMIT")
+                self._invalidate_stats()
                 return results
             except DuplicateJobError:
                 try:
